@@ -1,5 +1,7 @@
 /.nanoclaw-runtime/
 /.nanoclaw-install.*/
+/.zoya-asr/
+/.zoya-asr-install.*/
 /.agent.env
 /.env*
 .DS_Store

@@ -21,9 +21,6 @@ if [[ ! -d "$runtime/.git" ]]; then
   git -C "$staging" fetch --quiet --depth=1 origin "$revision"
   git -C "$staging" checkout --quiet --detach "$revision"
   git -C "$staging" apply "$profile_dir/runtime.patch"
-  if [[ -f "$profile_dir/project-tool.ts" ]]; then
-    git -C "$staging" apply "$profile_dir/project-tool.patch"
-  fi
   if [[ -e "$runtime" ]]; then
     printf 'Cannot install into the existing path %s\n' "$runtime" >&2
     exit 1
@@ -42,9 +39,11 @@ fi
   cat "$profile_dir/instructions.md"
 } > "$runtime/container/CLAUDE.md"
 
-if [[ -f "$profile_dir/project-tool.ts" ]]; then
-  cp "$profile_dir/project-tool.ts" "$runtime/container/agent-runner/src/mcp-tools/project.ts"
+if ! git -C "$runtime" apply --reverse --check "$profile_dir/notes.patch" 2>/dev/null; then
+  git -C "$runtime" apply "$profile_dir/notes.patch"
 fi
+cp "$profile_dir/project-tool.ts" "$runtime/container/agent-runner/src/mcp-tools/project.ts"
+cp "$profile_dir/voice.ts" "$runtime/src/zoya-voice.ts"
 
 if [[ "$action" == setup ]]; then
   cd "$runtime"

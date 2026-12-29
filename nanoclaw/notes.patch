@@ -1,0 +1,106 @@
+--- a/src/router.ts
++++ b/src/router.ts
+@@ -30,6 +30,7 @@
+ import { startTypingRefresh, stopTypingRefresh } from './modules/typing/index.js';
+ import { log } from './log.js';
+ import { resolveSession, writeSessionMessage, writeOutboundDirect } from './session-manager.js';
++import { prepareZoyaMessage } from './zoya-voice.js';
+ import { wakeContainer } from './container-runner.js';
+ import { getSession } from './db/sessions.js';
+ import type { AgentGroup, MessagingGroup, MessagingGroupAgent } from './types.js';
+@@ -447,6 +448,26 @@
+     }
+   }
+ 
++  let content = event.message.content;
++  let archiveOnly = false;
++  if (event.channelType === 'telegram' && event.message.kind === 'chat-sdk'
++      && mg.is_group === 0 && !event.replyTo) {
++    const note = await prepareZoyaMessage(content);
++    if (note.voiceFailed) {
++      writeOutboundDirect(session.agent_group_id, session.id, {
++        id: `voice-failed-${messageIdForAgent(event.message.id, agent.agent_group_id)}`,
++        kind: 'chat',
++        platformId: deliveryAddr.platformId,
++        channelType: deliveryAddr.channelType,
++        threadId: deliveryAddr.threadId,
++        content: JSON.stringify({ text: 'I couldn’t transcribe that voice note. Try sending it again or typing it.' }),
++      });
++    }
++    if (note.content === null) return;
++    content = note.content;
++    archiveOnly = !note.ask;
++  }
++
+   writeSessionMessage(session.agent_group_id, session.id, {
+     id: messageIdForAgent(event.message.id, agent.agent_group_id),
+     kind: event.message.kind,
+@@ -454,8 +475,9 @@
+     platformId: deliveryAddr.platformId,
+     channelType: deliveryAddr.channelType,
+     threadId: deliveryAddr.threadId,
+-    content: event.message.content,
+-    trigger: wake ? 1 : 0,
++    content,
++    trigger: wake && !archiveOnly ? 1 : 0,
++    archiveOnly,
+   });
+ 
+   log.info('Message routed', {
+@@ -469,7 +491,7 @@
+     agentGroupName: agentGroup.name,
+   });
+ 
+-  if (wake) {
++  if (wake && !archiveOnly) {
+     // Typing indicator + wake are only for the engaged branch; accumulated
+     // messages sit silently until a real trigger fires.
+     startTypingRefresh(session.id, session.agent_group_id, event.channelType, event.platformId, event.threadId);
+--- a/src/session-manager.ts
++++ b/src/session-manager.ts
+@@ -210,6 +210,7 @@
+      * a trigger-1 message does arrive.
+      */
+     trigger?: 0 | 1;
++    archiveOnly?: boolean;
+   },
+ ): void {
+   // Extract base64 attachment data, save to inbox, replace with file paths
+@@ -228,6 +229,7 @@
+       processAfter: message.processAfter ?? null,
+       recurrence: message.recurrence ?? null,
+       trigger: message.trigger ?? 1,
++      archiveOnly: message.archiveOnly,
+     });
+   } finally {
+     db.close();
+--- a/src/db/session-db.ts
++++ b/src/db/session-db.ts
+@@ -108,14 +108,16 @@
+      * Host countDueMessages gates on this; container reads everything.
+      */
+     trigger?: 0 | 1;
++    archiveOnly?: boolean;
+   },
+ ): void {
+   db.prepare(
+     `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, content, process_after, recurrence, series_id, trigger)
+-     VALUES (@id, @seq, @kind, @timestamp, 'pending', @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @id, @trigger)`,
++     VALUES (@id, @seq, @kind, @timestamp, @status, @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @id, @trigger)`,
+   ).run({
+     ...message,
+     trigger: message.trigger ?? 1,
++    status: message.archiveOnly ? 'completed' : 'pending',
+     seq: nextEvenSeq(db),
+   });
+ }
+--- a/container/agent-runner/src/mcp-tools/index.ts
++++ b/container/agent-runner/src/mcp-tools/index.ts
+@@ -10,6 +10,7 @@
+ import './interactive.js';
+ import './agents.js';
+ import './self-mod.js';
++import './project.js';
+ import { startMcpServer } from './server.js';
+ 
+ function log(msg: string): void {
