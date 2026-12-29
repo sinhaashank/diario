@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,11 +17,10 @@ interface Attachment {
 
 interface PreparedNote {
   content: string | null;
-  ask: boolean;
   voiceFailed: boolean;
 }
 
-export async function prepareZoyaMessage(raw: string): Promise<PreparedNote> {
+export async function prepareDiarioMessage(raw: string): Promise<PreparedNote> {
   const content = JSON.parse(raw) as { text?: string; attachments?: Attachment[] };
   const audio = content.attachments?.find((attachment) => attachment.type === 'audio');
   const text = content.text?.trim() ?? '';
@@ -31,25 +30,23 @@ export async function prepareZoyaMessage(raw: string): Promise<PreparedNote> {
     ? await transcribe(audio.data) : '';
   const voiceFailed = Boolean(audio && !transcript);
   const note = [text, transcript].filter(Boolean).join('\n');
-  const askPrefix = /^(?:ask\s*:\s*|(?:a\s+)?question\s+for\s+zoya\b[\s,:.?!-]*)/i;
-  const question = !voiceFailed && askPrefix.test(note) ? note.replace(askPrefix, '').trim() : '';
   return {
-    content: note ? JSON.stringify({ ...message, text: question || note,
-      zoyaStatus: question ? 'question' : transcript ? 'voice' : 'text' }) : null,
-    ask: Boolean(question),
+    content: note ? JSON.stringify({ ...message, text: note, diarioSource: transcript ? 'voice' : 'text' }) : null,
     voiceFailed,
   };
 }
 
 async function transcribe(base64Audio: string): Promise<string> {
-  const directory = path.resolve(process.cwd(), '..', '.zoya-asr');
+  const hostProject = path.resolve(process.cwd(), '..');
+  const installed = path.join(hostProject, '.diario-asr');
+  const directory = existsSync(installed) ? installed : path.join(hostProject, '.zoya-asr');
   let temporary: string | undefined;
   try {
     const [language, ffmpeg] = await Promise.all([
       readFile(path.join(directory, 'language'), 'utf8'),
       readFile(path.join(directory, 'ffmpeg'), 'utf8'),
     ]);
-    temporary = await mkdtemp(path.join(os.tmpdir(), 'zoya-voice-'));
+    temporary = await mkdtemp(path.join(os.tmpdir(), 'diario-voice-'));
     const input = path.join(temporary, 'voice');
     const pcm = path.join(temporary, 'voice.f32');
     await writeFile(input, Buffer.from(base64Audio, 'base64'), { mode: 0o600 });

@@ -2,6 +2,8 @@
 /.nanoclaw-install.*/
 /.zoya-asr/
 /.zoya-asr-install.*/
+/.diario-asr/
+/.diario-asr-install.*/
 /.agent.env
 /.env*
 .DS_Store

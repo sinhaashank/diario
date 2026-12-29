@@ -39,11 +39,15 @@ fi
   cat "$profile_dir/instructions.md"
 } > "$runtime/container/CLAUDE.md"
 
-if ! git -C "$runtime" apply --reverse --check "$profile_dir/notes.patch" 2>/dev/null; then
-  git -C "$runtime" apply "$profile_dir/notes.patch"
+if ! git -C "$runtime" apply --reverse --check "$profile_dir/diario.patch" 2>/dev/null; then
+  if ! git -C "$runtime" apply --reverse --check "$profile_dir/notes.patch" 2>/dev/null; then
+    git -C "$runtime" apply "$profile_dir/notes.patch"
+  fi
+  git -C "$runtime" apply "$profile_dir/diario.patch"
 fi
 cp "$profile_dir/project-tool.ts" "$runtime/container/agent-runner/src/mcp-tools/project.ts"
-cp "$profile_dir/voice.ts" "$runtime/src/zoya-voice.ts"
+cp "$profile_dir/journal.ts" "$runtime/container/agent-runner/src/mcp-tools/journal.ts"
+cp "$profile_dir/voice.ts" "$runtime/src/diario-voice.ts"
 
 if [[ "$action" == setup ]]; then
   cd "$runtime"

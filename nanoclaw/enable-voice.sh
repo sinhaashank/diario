@@ -17,7 +17,7 @@ for command in git cargo cc gzip ffmpeg; do
   command -v "$command" >/dev/null || { printf 'Install %s first.\n' "$command" >&2; exit 1; }
 done
 
-stage=$(mktemp -d "$project/.zoya-asr-install.XXXXXX")
+stage=$(mktemp -d "$project/.diario-asr-install.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 source_dir="$stage/source"
 printf 'Downloading the pinned TinyASR engine and %s model.\n' "$pack"
@@ -36,7 +36,7 @@ gzip -dc "$source_dir/models/$pack.tzf.gz" > "$stage/asr.tzf"
 gzip -dc "$source_dir/models/silero_vad.onnx.gz" > "$stage/vad.onnx"
 "$stage/transcribe" "$stage/asr.tzf" "$stage/vad.onnx" "$language" </dev/null >/dev/null
 
-install_dir="$project/.zoya-asr"
+install_dir="$project/.diario-asr"
 mkdir -p "$install_dir"
 printf '%s\n' "$language" > "$stage/language"
 printf '%s\n' "$(command -v ffmpeg)" > "$stage/ffmpeg"

@@ -1,0 +1,88 @@
+--- a/src/router.ts
++++ b/src/router.ts
+@@ -30,7 +30,7 @@
+ import { startTypingRefresh, stopTypingRefresh } from './modules/typing/index.js';
+ import { log } from './log.js';
+ import { resolveSession, writeSessionMessage, writeOutboundDirect } from './session-manager.js';
+-import { prepareZoyaMessage } from './zoya-voice.js';
++import { prepareDiarioMessage } from './diario-voice.js';
+ import { wakeContainer } from './container-runner.js';
+ import { getSession } from './db/sessions.js';
+ import type { AgentGroup, MessagingGroup, MessagingGroupAgent } from './types.js';
+@@ -449,10 +449,9 @@
+   }
+ 
+   let content = event.message.content;
+-  let archiveOnly = false;
+   if (event.channelType === 'telegram' && event.message.kind === 'chat-sdk'
+       && mg.is_group === 0 && !event.replyTo) {
+-    const note = await prepareZoyaMessage(content);
++    const note = await prepareDiarioMessage(content);
+     if (note.voiceFailed) {
+       writeOutboundDirect(session.agent_group_id, session.id, {
+         id: `voice-failed-${messageIdForAgent(event.message.id, agent.agent_group_id)}`,
+@@ -465,7 +464,6 @@
+     }
+     if (note.content === null) return;
+     content = note.content;
+-    archiveOnly = !note.ask;
+   }
+ 
+   writeSessionMessage(session.agent_group_id, session.id, {
+@@ -476,8 +474,7 @@
+     channelType: deliveryAddr.channelType,
+     threadId: deliveryAddr.threadId,
+     content,
+-    trigger: wake && !archiveOnly ? 1 : 0,
+-    archiveOnly,
++    trigger: wake ? 1 : 0,
+   });
+ 
+   log.info('Message routed', {
+@@ -491,7 +488,7 @@
+     agentGroupName: agentGroup.name,
+   });
+ 
+-  if (wake && !archiveOnly) {
++  if (wake) {
+     // Typing indicator + wake are only for the engaged branch; accumulated
+     // messages sit silently until a real trigger fires.
+     startTypingRefresh(session.id, session.agent_group_id, event.channelType, event.platformId, event.threadId);
+--- a/src/session-manager.ts
++++ b/src/session-manager.ts
+@@ -210,7 +210,6 @@
+      * a trigger-1 message does arrive.
+      */
+     trigger?: 0 | 1;
+-    archiveOnly?: boolean;
+   },
+ ): void {
+   // Extract base64 attachment data, save to inbox, replace with file paths
+@@ -229,7 +228,6 @@
+       processAfter: message.processAfter ?? null,
+       recurrence: message.recurrence ?? null,
+       trigger: message.trigger ?? 1,
+-      archiveOnly: message.archiveOnly,
+     });
+   } finally {
+     db.close();
+--- a/src/db/session-db.ts
++++ b/src/db/session-db.ts
+@@ -108,16 +108,14 @@
+      * Host countDueMessages gates on this; container reads everything.
+      */
+     trigger?: 0 | 1;
+-    archiveOnly?: boolean;
+   },
+ ): void {
+   db.prepare(
+     `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, content, process_after, recurrence, series_id, trigger)
+-     VALUES (@id, @seq, @kind, @timestamp, @status, @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @id, @trigger)`,
++     VALUES (@id, @seq, @kind, @timestamp, 'pending', @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @id, @trigger)`,
+   ).run({
+     ...message,
+     trigger: message.trigger ?? 1,
+-    status: message.archiveOnly ? 'completed' : 'pending',
+     seq: nextEvenSeq(db),
+   });
+ }
