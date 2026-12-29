@@ -1,0 +1,1788 @@
+diff --git a/container/Dockerfile b/container/Dockerfile
+index efa58b6..78f22e2 100644
+--- a/container/Dockerfile
++++ b/container/Dockerfile
+@@ -22,6 +22,7 @@ ARG INSTALL_CJK_FONTS=false
+ ARG CLAUDE_CODE_VERSION=2.1.116
+ ARG AGENT_BROWSER_VERSION=latest
+ ARG VERCEL_VERSION=52.2.1
++ARG OPENCODE_VERSION=1.4.17
+ ARG BUN_VERSION=1.3.12
+ 
+ # ---- System dependencies -----------------------------------------------------
+@@ -90,7 +91,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
+ #     binary (linux-arm64 variant on our image). Without the allowlist
+ #     the SDK fails at spawn time with "native binary not found".
+ ENV PNPM_HOME="/pnpm"
+-ENV PATH="$PNPM_HOME:$PATH"
++ENV PATH="$PNPM_HOME/bin:$PNPM_HOME:$PATH"
+ RUN corepack enable
+ 
+ RUN --mount=type=cache,target=/root/.cache/pnpm \
+@@ -104,6 +105,9 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
+ RUN --mount=type=cache,target=/root/.cache/pnpm \
+     pnpm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+ 
++RUN --mount=type=cache,target=/root/.cache/pnpm \
++    pnpm install -g "opencode-ai@${OPENCODE_VERSION}"
++
+ # ---- Entrypoint --------------------------------------------------------------
+ COPY entrypoint.sh /app/entrypoint.sh
+ RUN chmod +x /app/entrypoint.sh
+diff --git a/container/agent-runner/bun.lock b/container/agent-runner/bun.lock
+index 3c08828..b35971e 100644
+--- a/container/agent-runner/bun.lock
++++ b/container/agent-runner/bun.lock
+@@ -7,6 +7,7 @@
+       "dependencies": {
+         "@anthropic-ai/claude-agent-sdk": "^0.2.116",
+         "@modelcontextprotocol/sdk": "^1.12.1",
++        "@opencode-ai/sdk": "1.4.17",
+         "cron-parser": "^5.0.0",
+         "zod": "^4.0.0",
+       },
+@@ -44,6 +45,8 @@
+ 
+     "@modelcontextprotocol/sdk": ["@modelcontextprotocol/sdk@1.29.0", "", { "dependencies": { "@hono/node-server": "^1.19.9", "ajv": "^8.17.1", "ajv-formats": "^3.0.1", "content-type": "^1.0.5", "cors": "^2.8.5", "cross-spawn": "^7.0.5", "eventsource": "^3.0.2", "eventsource-parser": "^3.0.0", "express": "^5.2.1", "express-rate-limit": "^8.2.1", "hono": "^4.11.4", "jose": "^6.1.3", "json-schema-typed": "^8.0.2", "pkce-challenge": "^5.0.0", "raw-body": "^3.0.0", "zod": "^3.25 || ^4.0", "zod-to-json-schema": "^3.25.1" }, "peerDependencies": { "@cfworker/json-schema": "^4.1.1" }, "optionalPeers": ["@cfworker/json-schema"] }, "sha512-zo37mZA9hJWpULgkRpowewez1y6ML5GsXJPY8FI0tBBCd77HEvza4jDqRKOXgHNn867PVGCyTdzqpz0izu5ZjQ=="],
+ 
++    "@opencode-ai/sdk": ["@opencode-ai/sdk@1.4.17", "", { "dependencies": { "cross-spawn": "7.0.6" } }, "sha512-fb60CIZussOZNpYtmVkayUgeN5fodZ0QWAgUWhMev+CoTbskAoCVF1evKZHfPOeKTxw7hmKMi/DjWBCwLDEh4Q=="],
++
+     "@types/bun": ["@types/bun@1.3.12", "", { "dependencies": { "bun-types": "1.3.12" } }, "sha512-DBv81elK+/VSwXHDlnH3Qduw+KxkTIWi7TXkAeh24zpi5l0B2kUg9Ga3tb4nJaPcOFswflgi/yAvMVBPrxMB+A=="],
+ 
+     "@types/node": ["@types/node@22.19.17", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-wGdMcf+vPYM6jikpS/qhg6WiqSV/OhG+jeeHT/KlVqxYfD40iYJf9/AE1uQxVWFvU7MipKRkRv8NSHiCGgPr8Q=="],
+diff --git a/container/agent-runner/package.json b/container/agent-runner/package.json
+index e9af0b1..6e8a7a6 100644
+--- a/container/agent-runner/package.json
++++ b/container/agent-runner/package.json
+@@ -11,6 +11,7 @@
+   "dependencies": {
+     "@anthropic-ai/claude-agent-sdk": "^0.2.116",
+     "@modelcontextprotocol/sdk": "^1.12.1",
++    "@opencode-ai/sdk": "1.4.17",
+     "cron-parser": "^5.0.0",
+     "zod": "^4.0.0"
+   },
+diff --git a/container/agent-runner/src/providers/index.ts b/container/agent-runner/src/providers/index.ts
+index 70497cf..731343a 100644
+--- a/container/agent-runner/src/providers/index.ts
++++ b/container/agent-runner/src/providers/index.ts
+@@ -3,4 +3,5 @@
+ // level. Skills add a new provider by appending one import line below.
+ 
+ import './claude.js';
++import './opencode.js';
+ import './mock.js';
+diff --git a/container/agent-runner/src/providers/mcp-to-opencode.test.ts b/container/agent-runner/src/providers/mcp-to-opencode.test.ts
+new file mode 100644
+index 0000000..f41101a
+--- /dev/null
++++ b/container/agent-runner/src/providers/mcp-to-opencode.test.ts
+@@ -0,0 +1,59 @@
++import { describe, it, expect } from 'bun:test';
++
++import { mcpServersToOpenCodeConfig } from './mcp-to-opencode.js';
++
++describe('mcpServersToOpenCodeConfig', () => {
++  it('maps nanoclaw + extra server like v2 index.ts merge', () => {
++    const servers = {
++      nanoclaw: {
++        command: 'node',
++        args: ['/app/src/mcp-tools/index.js'],
++        env: {
++          SESSION_INBOUND_DB_PATH: '/workspace/inbound.db',
++          SESSION_OUTBOUND_DB_PATH: '/workspace/outbound.db',
++          SESSION_HEARTBEAT_PATH: '/workspace/.heartbeat',
++        },
++      },
++      extra: {
++        command: 'npx',
++        args: ['-y', 'some-mcp'],
++        env: { FOO: 'bar' },
++      },
++    };
++
++    const mcp = mcpServersToOpenCodeConfig(servers);
++
++    expect(mcp.nanoclaw).toEqual({
++      type: 'local',
++      command: ['node', '/app/src/mcp-tools/index.js'],
++      environment: {
++        SESSION_INBOUND_DB_PATH: '/workspace/inbound.db',
++        SESSION_OUTBOUND_DB_PATH: '/workspace/outbound.db',
++        SESSION_HEARTBEAT_PATH: '/workspace/.heartbeat',
++      },
++      enabled: true,
++    });
++
++    expect(mcp.extra).toEqual({
++      type: 'local',
++      command: ['npx', '-y', 'some-mcp'],
++      environment: { FOO: 'bar' },
++      enabled: true,
++    });
++  });
++
++  it('omits environment when env is empty', () => {
++    const mcp = mcpServersToOpenCodeConfig({
++      x: { command: 'true', args: [], env: {} },
++    });
++    expect(mcp.x).toEqual({
++      type: 'local',
++      command: ['true'],
++      enabled: true,
++    });
++  });
++
++  it('returns empty record for undefined', () => {
++    expect(mcpServersToOpenCodeConfig(undefined)).toEqual({});
++  });
++});
+diff --git a/container/agent-runner/src/providers/mcp-to-opencode.ts b/container/agent-runner/src/providers/mcp-to-opencode.ts
+new file mode 100644
+index 0000000..7e90e0e
+--- /dev/null
++++ b/container/agent-runner/src/providers/mcp-to-opencode.ts
+@@ -0,0 +1,39 @@
++import type { McpServerConfig } from './types.js';
++
++/** OpenCode `mcp` entry shape (local stdio server). */
++export type OpenCodeMcpLocal = {
++  type: 'local';
++  command: string[];
++  environment?: Record<string, string>;
++  enabled: true;
++};
++
++/** OpenCode `mcp` entry shape (remote HTTP server). */
++export type OpenCodeMcpRemote = {
++  type: 'remote';
++  url: string;
++  headers?: Record<string, string>;
++  enabled: true;
++};
++
++export type OpenCodeMcpEntry = OpenCodeMcpLocal | OpenCodeMcpRemote;
++
++/**
++ * Map NanoClaw v2 MCP definitions (same shape as Claude Agent SDK) into
++ * OpenCode config `mcp` field. Stdio-only until `McpServerConfig` gains remote.
++ */
++export function mcpServersToOpenCodeConfig(
++  servers: Record<string, McpServerConfig> | undefined,
++): Record<string, OpenCodeMcpEntry> {
++  const out: Record<string, OpenCodeMcpEntry> = {};
++  if (!servers) return out;
++  for (const [name, cfg] of Object.entries(servers)) {
++    out[name] = {
++      type: 'local',
++      command: [cfg.command, ...cfg.args],
++      ...(Object.keys(cfg.env).length > 0 ? { environment: cfg.env } : {}),
++      enabled: true,
++    };
++  }
++  return out;
++}
+diff --git a/container/agent-runner/src/providers/opencode.factory.test.ts b/container/agent-runner/src/providers/opencode.factory.test.ts
+new file mode 100644
+index 0000000..c5fd2b1
+--- /dev/null
++++ b/container/agent-runner/src/providers/opencode.factory.test.ts
+@@ -0,0 +1,10 @@
++import { describe, it, expect } from 'bun:test';
++
++import { createProvider } from './factory.js';
++import { OpenCodeProvider } from './opencode.js';
++
++describe('createProvider (opencode)', () => {
++  it('returns OpenCodeProvider for opencode', () => {
++    expect(createProvider('opencode')).toBeInstanceOf(OpenCodeProvider);
++  });
++});
+diff --git a/container/agent-runner/src/providers/opencode.ts b/container/agent-runner/src/providers/opencode.ts
+new file mode 100644
+index 0000000..e78527e
+--- /dev/null
++++ b/container/agent-runner/src/providers/opencode.ts
+@@ -0,0 +1,423 @@
++import { spawn, type ChildProcess } from 'child_process';
++
++import { createOpencodeClient, type OpencodeClient } from '@opencode-ai/sdk';
++
++import { registerProvider } from './provider-registry.js';
++import type { AgentProvider, AgentQuery, ProviderEvent, ProviderOptions, QueryInput } from './types.js';
++import { mcpServersToOpenCodeConfig } from './mcp-to-opencode.js';
++
++function log(msg: string): void {
++  console.error(`[opencode-provider] ${msg}`);
++}
++
++const SESSION_STATUS_RETRY_ERROR_AFTER = 3;
++
++/** Stale / dead OpenCode session heuristics (complement Claude-centric host patterns). */
++const STALE_SESSION_RE =
++  /no conversation found|ENOENT.*\.jsonl|session.*not found|NotFoundError|connection reset|ECONNRESET|404|event timeout/i;
++
++function killProcessTree(proc: ChildProcess): void {
++  if (!proc.pid) return;
++  try {
++    process.kill(-proc.pid, 'SIGKILL');
++  } catch {
++    try {
++      proc.kill('SIGKILL');
++    } catch {
++      /* ignore */
++    }
++  }
++}
++
++function spawnOpencodeServer(config: Record<string, unknown>, timeoutMs = 10_000): Promise<{ url: string; proc: ChildProcess }> {
++  return new Promise((resolve, reject) => {
++    const hostname = '127.0.0.1';
++    const port = 4096;
++    const proc = spawn('opencode', ['serve', `--hostname=${hostname}`, `--port=${port}`], {
++      env: {
++        ...process.env,
++        OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
++      },
++      detached: true,
++    });
++
++    const id = setTimeout(() => {
++      killProcessTree(proc);
++      reject(new Error(`Timeout waiting for OpenCode server to start after ${timeoutMs}ms`));
++    }, timeoutMs);
++
++    let output = '';
++    proc.stdout?.on('data', (chunk: Buffer) => {
++      output += chunk.toString();
++      for (const line of output.split('\n')) {
++        if (line.startsWith('opencode server listening')) {
++          const match = line.match(/on\s+(https?:\/\/[^\s]+)/);
++          if (match) {
++            clearTimeout(id);
++            resolve({ url: match[1], proc });
++          }
++        }
++      }
++    });
++    proc.stderr?.on('data', (chunk: Buffer) => {
++      output += chunk.toString();
++    });
++    proc.on('exit', (code) => {
++      clearTimeout(id);
++      let msg = `OpenCode server exited with code ${code}`;
++      if (output.trim()) msg += `\nServer output: ${output}`;
++      reject(new Error(msg));
++    });
++    proc.on('error', (err) => {
++      clearTimeout(id);
++      reject(err);
++    });
++  });
++}
++
++function wrapPromptWithContext(text: string, systemInstructions?: string): string {
++  let out = text;
++  if (systemInstructions) {
++    out = `<system>\n${systemInstructions}\n</system>\n\n${out}`;
++  }
++  return out;
++}
++
++function buildOpenCodeConfig(options: ProviderOptions): Record<string, unknown> {
++  const provider = process.env.OPENCODE_PROVIDER || 'anthropic';
++  const model = process.env.OPENCODE_MODEL;
++  const smallModel = process.env.OPENCODE_SMALL_MODEL;
++  const proxyUrl = process.env.OPENCODE_BASE_URL || process.env.ANTHROPIC_BASE_URL;
++
++  const providerModelId = model ? model.replace(new RegExp(`^${provider}/`), '') : undefined;
++  const providerSmallModelId = smallModel ? smallModel.replace(new RegExp(`^${provider}/`), '') : undefined;
++  const modelsToRegister = [providerModelId, providerSmallModelId]
++    .filter(Boolean)
++    .filter((mid, i, a) => a.indexOf(mid as string) === i);
++
++  const providerOptions: Record<string, unknown> =
++    provider === 'anthropic'
++      ? {}
++      : {
++          [provider]: {
++            options: { apiKey: 'placeholder', baseURL: proxyUrl },
++            ...(modelsToRegister.length > 0
++              ? {
++                  models: Object.fromEntries(
++                    modelsToRegister.map((mid) => [mid, { id: mid, name: mid, tool_call: true }]),
++                  ),
++                }
++              : {}),
++          },
++        };
++
++  const mcp = mcpServersToOpenCodeConfig(options.mcpServers);
++
++  // Load shared base + per-group fragments + per-group memory through OpenCode's
++  // native instructions pipeline (session/instruction.ts). Absolute paths with
++  // globs are supported. Files are read raw — `@./...` includes are NOT expanded
++  // by OpenCode, so point at the concrete files, not at composed CLAUDE.md.
++  const instructions = [
++    '/app/CLAUDE.md',
++    '/workspace/agent/.claude-fragments/*.md',
++    '/workspace/agent/CLAUDE.local.md',
++  ];
++
++  return {
++    ...(model ? { model } : {}),
++    ...(smallModel ? { small_model: smallModel } : {}),
++    enabled_providers: [provider],
++    permission: 'allow',
++    autoupdate: false,
++    snapshot: false,
++    provider: providerOptions,
++    instructions,
++    mcp,
++  };
++}
++
++type SharedRuntime = {
++  proc: ChildProcess;
++  client: OpencodeClient;
++  stream: AsyncGenerator<{ type: string; properties: Record<string, unknown> }, void, void>;
++  streamRelease: () => void;
++};
++
++let sharedRuntime: SharedRuntime | null = null;
++let sharedConfigKey: string | null = null;
++let sharedInit: Promise<SharedRuntime> | null = null;
++
++function runtimeConfigKey(options: ProviderOptions): string {
++  return JSON.stringify({
++    mcp: mcpServersToOpenCodeConfig(options.mcpServers),
++    model: process.env.OPENCODE_MODEL,
++    small: process.env.OPENCODE_SMALL_MODEL,
++    op: process.env.OPENCODE_PROVIDER,
++  });
++}
++
++async function ensureSharedRuntime(options: ProviderOptions): Promise<SharedRuntime> {
++  const key = runtimeConfigKey(options);
++  if (sharedRuntime && sharedConfigKey === key) return sharedRuntime;
++
++  if (sharedInit) return sharedInit;
++
++  sharedInit = (async () => {
++    if (sharedRuntime) {
++      destroySharedRuntime();
++    }
++    const config = buildOpenCodeConfig(options);
++    const { url, proc } = await spawnOpencodeServer(config);
++    const client = createOpencodeClient({ baseUrl: url });
++    const sub = await client.event.subscribe();
++    const stream = sub.stream as AsyncGenerator<{ type: string; properties: Record<string, unknown> }, void, void>;
++    sharedRuntime = {
++      proc,
++      client,
++      stream,
++      streamRelease: () => {
++        void stream.return?.(undefined);
++      },
++    };
++    sharedConfigKey = key;
++    sharedInit = null;
++    return sharedRuntime;
++  })();
++
++  return sharedInit;
++}
++
++export function destroySharedRuntime(): void {
++  if (sharedRuntime) {
++    try {
++      sharedRuntime.streamRelease();
++    } catch {
++      /* ignore */
++    }
++    killProcessTree(sharedRuntime.proc);
++    sharedRuntime = null;
++    sharedConfigKey = null;
++  }
++  sharedInit = null;
++}
++
++function sessionErrorMessage(props: { error?: unknown }): string {
++  const err = props.error as { data?: { message?: string } } | undefined;
++  if (err && typeof err === 'object' && err.data && typeof err.data.message === 'string') {
++    return err.data.message;
++  }
++  return JSON.stringify(props.error) || 'OpenCode session error';
++}
++
++export class OpenCodeProvider implements AgentProvider {
++  readonly supportsNativeSlashCommands = false;
++
++  private readonly options: ProviderOptions;
++  private activeSessionId: string | undefined;
++
++  constructor(options: ProviderOptions = {}) {
++    this.options = options;
++  }
++
++  isSessionInvalid(err: unknown): boolean {
++    const msg = err instanceof Error ? err.message : String(err);
++    return STALE_SESSION_RE.test(msg);
++  }
++
++  query(input: QueryInput): AgentQuery {
++    if (input.continuation) {
++      this.activeSessionId = input.continuation;
++    } else {
++      this.activeSessionId = undefined;
++    }
++
++    const pending: string[] = [];
++    let waiting: (() => void) | null = null;
++    let ended = false;
++    let aborted = false;
++
++    const systemInstructions = input.systemContext?.instructions;
++    pending.push(wrapPromptWithContext(input.prompt, systemInstructions));
++
++    const kick = (): void => {
++      waiting?.();
++    };
++
++    const self = this;
++    const IDLE_TIMEOUT_MS = Number(process.env.OPENCODE_IDLE_TIMEOUT_MS) || 300_000;
++
++    async function* gen(): AsyncGenerator<ProviderEvent> {
++      let initYielded = false;
++      const rt = await ensureSharedRuntime(self.options);
++      const { client, stream } = rt;
++
++      while (!aborted) {
++        while (pending.length === 0 && !ended && !aborted) {
++          await new Promise<void>((resolve) => {
++            waiting = resolve;
++          });
++          waiting = null;
++        }
++
++        if (aborted) return;
++        if (pending.length === 0 && ended) return;
++
++        const text = pending.shift()!;
++        let sessionId = self.activeSessionId;
++
++        if (!sessionId) {
++          const created = await client.session.create();
++          if (created.error) {
++            throw new Error(`OpenCode: failed to create session: ${JSON.stringify(created.error)}`);
++          }
++          sessionId = created.data?.id;
++          if (!sessionId) throw new Error('OpenCode: failed to create session (no id)');
++          self.activeSessionId = sessionId;
++        }
++
++        if (!initYielded) {
++          yield { type: 'init', continuation: sessionId };
++          initYielded = true;
++        }
++
++        const promptRes = await client.session.promptAsync({
++          path: { id: sessionId },
++          body: { parts: [{ type: 'text', text }] },
++        });
++        if (promptRes.error) {
++          self.activeSessionId = undefined;
++          throw new Error(`OpenCode promptAsync: ${JSON.stringify(promptRes.error)}`);
++        }
++
++        const partTextByMessageId = new Map<string, string>();
++        const roleByMessageId = new Map<string, string>();
++        let lastEventAt = Date.now();
++        let eventTimedOut = false;
++        const timeoutCheck = setInterval(() => {
++          if (Date.now() - lastEventAt > IDLE_TIMEOUT_MS) {
++            log(`OpenCode event timeout (${IDLE_TIMEOUT_MS}ms) — clearing session ${sessionId}`);
++            eventTimedOut = true;
++            self.activeSessionId = undefined;
++            destroySharedRuntime();
++            kick();
++          }
++        }, 5000);
++
++        try {
++          turn: while (true) {
++            if (aborted) return;
++            if (eventTimedOut) {
++              throw new Error(`OpenCode event timeout (${IDLE_TIMEOUT_MS}ms)`);
++            }
++
++            const { value: ev, done } = await stream.next();
++            if (done) {
++              throw new Error('OpenCode SSE stream ended unexpectedly');
++            }
++
++            if (!ev?.type || ev.type === 'server.connected' || ev.type === 'server.heartbeat') continue;
++
++            lastEventAt = Date.now();
++            yield { type: 'activity' };
++
++            switch (ev.type) {
++              case 'message.updated': {
++                const info = ev.properties.info as { id?: string; role?: string } | undefined;
++                if (info?.id && info?.role) {
++                  roleByMessageId.set(info.id, info.role);
++                }
++                break;
++              }
++              case 'message.part.updated': {
++                const part = ev.properties.part as { type?: string; messageID?: string; text?: string } | undefined;
++                if (part?.type === 'text' && part.messageID && part.text) {
++                  partTextByMessageId.set(part.messageID, part.text);
++                }
++                break;
++              }
++              case 'permission.updated': {
++                const perm = ev.properties as { id?: string; sessionID?: string };
++                if (perm.sessionID === sessionId && perm.id) {
++                  try {
++                    await client.postSessionIdPermissionsPermissionId({
++                      path: { id: sessionId, permissionID: perm.id },
++                      body: { response: 'always' },
++                    });
++                  } catch (err) {
++                    log(`Failed to auto-reply permission: ${err instanceof Error ? err.message : String(err)}`);
++                  }
++                }
++                break;
++              }
++              case 'session.status': {
++                const props = ev.properties as {
++                  sessionID?: string;
++                  status?: { type?: string; attempt?: number; message?: string };
++                };
++                if (props.sessionID !== sessionId) break;
++                const st = props.status;
++                if (
++                  st?.type === 'retry' &&
++                  typeof st.attempt === 'number' &&
++                  st.attempt >= SESSION_STATUS_RETRY_ERROR_AFTER &&
++                  st.message
++                ) {
++                  self.activeSessionId = undefined;
++                  throw new Error(`OpenCode retry limit (${st.attempt}): ${st.message}`);
++                }
++                break;
++              }
++              case 'session.error': {
++                const props = ev.properties as { sessionID?: string; error?: unknown };
++                if (props.sessionID === sessionId || props.sessionID === undefined) {
++                  self.activeSessionId = undefined;
++                  throw new Error(sessionErrorMessage(props));
++                }
++                break;
++              }
++              case 'session.idle': {
++                const sid = (ev.properties as { sessionID?: string }).sessionID;
++                if (sid === sessionId) {
++                  break turn;
++                }
++                break;
++              }
++              default:
++                break;
++            }
++          }
++        } finally {
++          clearInterval(timeoutCheck);
++        }
++
++        let resultText = '';
++        for (const [msgId, role] of roleByMessageId) {
++          if (role === 'assistant') {
++            resultText = partTextByMessageId.get(msgId) ?? resultText;
++          }
++        }
++        yield { type: 'result', text: resultText || null };
++      }
++    }
++
++    return {
++      push: (message: string) => {
++        pending.push(wrapPromptWithContext(message, systemInstructions));
++        kick();
++      },
++      end: () => {
++        ended = true;
++        kick();
++      },
++      events: gen(),
++      abort: () => {
++        aborted = true;
++        this.activeSessionId = undefined;
++        kick();
++        destroySharedRuntime();
++      },
++    };
++  }
++}
++
++registerProvider('opencode', (opts) => new OpenCodeProvider(opts));
+diff --git a/package.json b/package.json
+index 3f4794c..869eaa5 100644
+--- a/package.json
++++ b/package.json
+@@ -24,6 +24,7 @@
+     "test:watch": "vitest"
+   },
+   "dependencies": {
++    "@chat-adapter/telegram": "4.26.0",
+     "@clack/core": "^1.2.0",
+     "@clack/prompts": "^1.2.0",
+     "@onecli-sh/sdk": "^0.3.1",
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 3f74033..cba87c4 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -8,6 +8,9 @@ importers:
+ 
+   .:
+     dependencies:
++      '@chat-adapter/telegram':
++        specifier: 4.26.0
++        version: 4.26.0
+       '@clack/core':
+         specifier: ^1.2.0
+         version: 1.2.0
+@@ -69,6 +72,12 @@ importers:
+ 
+ packages:
+ 
++  '@chat-adapter/shared@4.26.0':
++    resolution: {integrity: sha512-YD0MGktFXrArUqTBsyPfL5vkdD1WBS58PAWO0oVrMQAMmPxpAXfWGjBtZCkf3y8R8Svb0uVuVXiMZSForaEnMQ==}
++
++  '@chat-adapter/telegram@4.26.0':
++    resolution: {integrity: sha512-PE2HoCQ4648VNKZTuHFanQNoYzM/niNoSbDyYlPq6VOoB5qsoo1ctR8TERyl1EfPBNexWZpSWYrrnQPr15LUfA==}
++
+   '@clack/core@1.2.0':
+     resolution: {integrity: sha512-qfxof/3T3t9DPU/Rj3OmcFyZInceqj/NVtO9rwIuJqCUgh32gwPjpFQQp/ben07qKlhpwq7GzfWpST4qdJ5Drg==}
+ 
+@@ -1493,6 +1502,19 @@ packages:
+ 
+ snapshots:
+ 
++  '@chat-adapter/shared@4.26.0':
++    dependencies:
++      chat: 4.26.0
++    transitivePeerDependencies:
++      - supports-color
++
++  '@chat-adapter/telegram@4.26.0':
++    dependencies:
++      '@chat-adapter/shared': 4.26.0
++      chat: 4.26.0
++    transitivePeerDependencies:
++      - supports-color
++
+   '@clack/core@1.2.0':
+     dependencies:
+       fast-wrap-ansi: 0.1.6
+diff --git a/src/channels/index.ts b/src/channels/index.ts
+index e9b3bd1..36f39bf 100644
+--- a/src/channels/index.ts
++++ b/src/channels/index.ts
+@@ -7,3 +7,4 @@
+ // self-registration import below.
+ 
+ import './cli.js';
++import './telegram.js';
+diff --git a/src/channels/telegram-markdown-sanitize.test.ts b/src/channels/telegram-markdown-sanitize.test.ts
+new file mode 100644
+index 0000000..6bad067
+--- /dev/null
++++ b/src/channels/telegram-markdown-sanitize.test.ts
+@@ -0,0 +1,78 @@
++import { describe, it, expect } from 'vitest';
++import { sanitizeTelegramLegacyMarkdown } from './telegram-markdown-sanitize.js';
++
++describe('sanitizeTelegramLegacyMarkdown', () => {
++  it('downgrades CommonMark **bold** to legacy *bold*', () => {
++    expect(sanitizeTelegramLegacyMarkdown('**Host path**')).toBe('*Host path*');
++  });
++
++  it('downgrades CommonMark __bold__ to legacy _italic_', () => {
++    expect(sanitizeTelegramLegacyMarkdown('__label__')).toBe('_label_');
++  });
++
++  it('leaves balanced legacy *bold* and _italic_ alone', () => {
++    expect(sanitizeTelegramLegacyMarkdown('a *b* c _d_ e')).toBe('a *b* c _d_ e');
++  });
++
++  it('preserves inline code spans untouched', () => {
++    const input = 'see `file_name.py` and `**not bold**` here';
++    expect(sanitizeTelegramLegacyMarkdown(input)).toBe(input);
++  });
++
++  it('preserves fenced code blocks untouched', () => {
++    const input = '```\nfoo_bar **baz**\n```';
++    expect(sanitizeTelegramLegacyMarkdown(input)).toBe(input);
++  });
++
++  it('strips formatting chars on odd delimiter count (unbalanced *)', () => {
++    expect(sanitizeTelegramLegacyMarkdown('a * b *c*')).toBe('a  b c');
++  });
++
++  it('strips formatting chars on odd delimiter count (unbalanced _)', () => {
++    expect(sanitizeTelegramLegacyMarkdown('file_name has _one italic_')).toBe('filename has one italic');
++  });
++
++  it('strips brackets when unbalanced', () => {
++    expect(sanitizeTelegramLegacyMarkdown('see [docs here')).toBe('see docs here');
++  });
++
++  it('leaves matched brackets (e.g. links) alone when counts balance', () => {
++    const input = 'see [docs](https://example.com) for more';
++    expect(sanitizeTelegramLegacyMarkdown(input)).toBe(input);
++  });
++
++  it('fixes the real failing message', () => {
++    const input =
++      'Sure! What do you want to mount, and where should it appear inside the container?\n\n' +
++      '- **Host path** (on your machine): e.g. `~/projects/webapp`\n' +
++      '- **Container path**: e.g. `workspace/webapp`\n' +
++      '- **Read-only or read-write?**';
++    const out = sanitizeTelegramLegacyMarkdown(input);
++    expect(out).not.toContain('**');
++    expect(out).toContain('*Host path*');
++    expect(out).toContain('`~/projects/webapp`');
++    expect((out.match(/\*/g) ?? []).length % 2).toBe(0);
++  });
++
++  it('is a no-op on empty string', () => {
++    expect(sanitizeTelegramLegacyMarkdown('')).toBe('');
++  });
++
++  it('replaces dash list bullets with • so the adapter does not re-emit `*` markers', () => {
++    expect(sanitizeTelegramLegacyMarkdown('- one\n- two')).toBe('• one\n• two');
++  });
++
++  it('preserves indented list structure', () => {
++    expect(sanitizeTelegramLegacyMarkdown('  - nested')).toBe('  • nested');
++  });
++
++  it('flattens Markdown horizontal rules (---, ***, ___)', () => {
++    const input = 'before\n---\n***\n___\nafter';
++    expect(sanitizeTelegramLegacyMarkdown(input)).toBe('before\n⎯⎯⎯\n⎯⎯⎯\n⎯⎯⎯\nafter');
++  });
++
++  it('leaves horizontal rules inside code blocks alone', () => {
++    const input = '```\n---\n```';
++    expect(sanitizeTelegramLegacyMarkdown(input)).toBe(input);
++  });
++});
+diff --git a/src/channels/telegram-markdown-sanitize.ts b/src/channels/telegram-markdown-sanitize.ts
+new file mode 100644
+index 0000000..c848c11
+--- /dev/null
++++ b/src/channels/telegram-markdown-sanitize.ts
+@@ -0,0 +1,55 @@
++/**
++ * Sanitize outbound text for Telegram's legacy `Markdown` parse mode.
++ *
++ * WORKAROUND: The @chat-adapter/telegram adapter hardcodes parse_mode=Markdown
++ * (legacy) but its converter emits CommonMark. Messages with `**bold**`, odd
++ * delimiter counts, or malformed links are rejected by Telegram and dropped
++ * after retries. Remove this once upstream ships real mode-aware conversion
++ * (vercel/chat PR #367 adds the knob; a follow-up is needed for the converter).
++ */
++
++const CODE_PATTERN = /```[\s\S]*?```|`[^`\n]*`/g;
++const PLACEHOLDER_PREFIX = '\x00CODE';
++const PLACEHOLDER_SUFFIX = '\x00';
++
++export function sanitizeTelegramLegacyMarkdown(input: string): string {
++  if (!input) return input;
++
++  const codeSegments: string[] = [];
++  let text = input.replace(CODE_PATTERN, (m) => {
++    codeSegments.push(m);
++    return `${PLACEHOLDER_PREFIX}${codeSegments.length - 1}${PLACEHOLDER_SUFFIX}`;
++  });
++
++  // The adapter re-parses and re-stringifies markdown before sending, which
++  // rewrites `- item` list bullets into `* item` — injecting unbalanced
++  // asterisks that Telegram's legacy Markdown parser then rejects. Replace
++  // list bullets with a plain Unicode bullet so the adapter treats the line
++  // as prose.
++  text = text.replace(/^(\s*)[-+]\s+/gm, '$1• ');
++
++  // Flatten Markdown horizontal rules (bare --- / *** / ___ lines) to a
++  // plain Unicode divider. The parser doesn't understand HR syntax and the
++  // `*` / `_` characters would otherwise unbalance the delimiter counts below.
++  text = text.replace(/^[ \t]*[-_*]{3,}[ \t]*$/gm, '⎯⎯⎯');
++
++  text = text.replace(/\*\*([^*\n]+?)\*\*/g, '*$1*');
++  text = text.replace(/__([^_\n]+?)__/g, '_$1_');
++
++  const starCount = (text.match(/\*/g) ?? []).length;
++  const underCount = (text.match(/_/g) ?? []).length;
++  if (starCount % 2 !== 0 || underCount % 2 !== 0) {
++    text = text.replace(/[*_]/g, '');
++  }
++
++  const openBrackets = (text.match(/\[/g) ?? []).length;
++  const closeBrackets = (text.match(/\]/g) ?? []).length;
++  if (openBrackets !== closeBrackets) {
++    text = text.replace(/[[\]]/g, '');
++  }
++
++  return text.replace(
++    new RegExp(`${PLACEHOLDER_PREFIX}(\\d+)${PLACEHOLDER_SUFFIX}`, 'g'),
++    (_, i) => codeSegments[Number(i)],
++  );
++}
+diff --git a/src/channels/telegram-pairing.test.ts b/src/channels/telegram-pairing.test.ts
+new file mode 100644
+index 0000000..1d66550
+--- /dev/null
++++ b/src/channels/telegram-pairing.test.ts
+@@ -0,0 +1,248 @@
++import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
++import fs from 'fs';
++import path from 'path';
++import os from 'os';
++
++vi.mock('../log.js', () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
++
++import {
++  createPairing,
++  tryConsume,
++  getStatus,
++  getPairing,
++  waitForPairing,
++  extractCode,
++  extractAddressedText,
++  _setStorePathForTest,
++  _resetForTest,
++} from './telegram-pairing.js';
++
++let tmpDir: string;
++
++beforeEach(() => {
++  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-pair-'));
++  _setStorePathForTest(path.join(tmpDir, 'pairings.json'));
++});
++
++afterEach(() => {
++  _resetForTest();
++  _setStorePathForTest(null);
++  fs.rmSync(tmpDir, { recursive: true, force: true });
++});
++
++describe('extractAddressedText', () => {
++  it('strips @botname prefix', () => {
++    expect(extractAddressedText('@nanobot 1234', 'nanobot')).toBe('1234');
++  });
++  it('is case-insensitive', () => {
++    expect(extractAddressedText('@NanoBot hello', 'nanobot')).toBe('hello');
++  });
++  it('returns null when not addressed', () => {
++    expect(extractAddressedText('hello 1234', 'nanobot')).toBeNull();
++  });
++  it('returns null when address is mid-text', () => {
++    expect(extractAddressedText('hi @nanobot 1234', 'nanobot')).toBeNull();
++  });
++});
++
++describe('extractCode', () => {
++  it('accepts a bare 4-digit code', () => {
++    expect(extractCode('0349', 'nanobot')).toBe('0349');
++  });
++  it('accepts 4-digit code after @botname', () => {
++    expect(extractCode('@nanobot 0042', 'nanobot')).toBe('0042');
++  });
++  it('rejects non-4-digit numbers', () => {
++    expect(extractCode('@nanobot 12345', 'nanobot')).toBeNull();
++    expect(extractCode('@nanobot 12', 'nanobot')).toBeNull();
++    expect(extractCode('12345', 'nanobot')).toBeNull();
++  });
++  it('rejects loose matches with surrounding text', () => {
++    expect(extractCode('my pin is 0349', 'nanobot')).toBeNull();
++    expect(extractCode('0349 thanks', 'nanobot')).toBeNull();
++  });
++});
++
++describe('createPairing', () => {
++  it('generates a 4-digit code', async () => {
++    const r = await createPairing('main');
++    expect(r.code).toMatch(/^\d{4}$/);
++    expect(r.status).toBe('pending');
++  });
++
++  it('does not collide with active codes', async () => {
++    const codes = new Set<string>();
++    for (let i = 0; i < 20; i++) {
++      const r = await createPairing('main');
++      expect(codes.has(r.code)).toBe(false);
++      codes.add(r.code);
++    }
++  });
++});
++
++describe('tryConsume', () => {
++  it('matches and marks consumed', async () => {
++    const r = await createPairing('main');
++    const consumed = await tryConsume({
++      text: `@nanobot ${r.code}`,
++      botUsername: 'nanobot',
++      platformId: 'telegram:123',
++      isGroup: false,
++      adminUserId: 'u1',
++    });
++    expect(consumed).not.toBeNull();
++    expect(consumed!.status).toBe('consumed');
++    expect(consumed!.consumed?.platformId).toBe('telegram:123');
++    expect(consumed!.consumed?.adminUserId).toBe('u1');
++    expect(getStatus(r.code)).toBe('consumed');
++  });
++
++  it('returns null on no match (silent drop)', async () => {
++    await createPairing('main');
++    const out = await tryConsume({
++      text: '@nanobot 9999',
++      botUsername: 'nanobot',
++      platformId: 'x',
++      isGroup: false,
++    });
++    expect(out).toBeNull();
++  });
++
++  it('matches a bare code without @botname addressing', async () => {
++    const r = await createPairing('main');
++    const out = await tryConsume({
++      text: r.code,
++      botUsername: 'nanobot',
++      platformId: 'x',
++      isGroup: false,
++    });
++    expect(out).not.toBeNull();
++    expect(out!.status).toBe('consumed');
++  });
++
++  it('cannot be consumed twice', async () => {
++    const r = await createPairing('main');
++    await tryConsume({ text: `@b ${r.code}`, botUsername: 'b', platformId: 'p', isGroup: false });
++    const second = await tryConsume({ text: `@b ${r.code}`, botUsername: 'b', platformId: 'p', isGroup: false });
++    expect(second).toBeNull();
++  });
++
++  it('cannot consume an invalidated pairing', async () => {
++    const r = await createPairing('main');
++    // Invalidate by sending a wrong code
++    await tryConsume({ text: '9999', botUsername: 'b', platformId: 'p', isGroup: false });
++    const out = await tryConsume({ text: `@b ${r.code}`, botUsername: 'b', platformId: 'p', isGroup: false });
++    expect(out).toBeNull();
++    expect(getStatus(r.code)).toBe('invalidated');
++  });
++});
++
++describe('getStatus', () => {
++  it('returns unknown for missing codes', () => {
++    expect(getStatus('0000')).toBe('unknown');
++  });
++});
++
++describe('waitForPairing', () => {
++  it('resolves when consumed', async () => {
++    const r = await createPairing('main');
++    const p = waitForPairing(r.code, { pollMs: 50 });
++    setTimeout(() => {
++      tryConsume({ text: `@b ${r.code}`, botUsername: 'b', platformId: 'tg:1', isGroup: true, name: 'Group' });
++    }, 100);
++    const consumed = await p;
++    expect(consumed.status).toBe('consumed');
++    expect(consumed.consumed?.name).toBe('Group');
++  });
++
++  it('rejects on invalidation', async () => {
++    const r = await createPairing('main');
++    const waiter = waitForPairing(r.code, { pollMs: 30 });
++    setTimeout(() => {
++      tryConsume({ text: '0000', botUsername: 'b', platformId: 'tg:1', isGroup: false });
++    }, 60);
++    await expect(waiter).rejects.toThrow(/invalidated/);
++  });
++});
++
++describe('replace-by-default', () => {
++  it('supersedes an existing pending pairing with the same intent', async () => {
++    const first = await createPairing('main');
++    const second = await createPairing('main');
++    expect(getStatus(first.code)).toBe('invalidated');
++    expect(getStatus(second.code)).toBe('pending');
++  });
++
++  it('does not supersede pairings with a different intent', async () => {
++    const a = await createPairing({ kind: 'wire-to', folder: 'work' });
++    const b = await createPairing({ kind: 'wire-to', folder: 'side' });
++    expect(getStatus(a.code)).toBe('pending');
++    expect(getStatus(b.code)).toBe('pending');
++  });
++
++  it('causes waitForPairing on the old code to reject as invalidated', async () => {
++    const first = await createPairing('main');
++    const waiter = waitForPairing(first.code, { pollMs: 30 });
++    await new Promise((r) => setTimeout(r, 50));
++    await createPairing('main');
++    await expect(waiter).rejects.toThrow(/invalidated/);
++  });
++});
++
++describe('attempt tracking', () => {
++  it('fires onAttempt for a wrong code, invalidates the pairing, and rejects the waiter', async () => {
++    const r = await createPairing('main');
++    const attempts: string[] = [];
++    const waiter = waitForPairing(r.code, {
++      pollMs: 30,
++      onAttempt: (a) => attempts.push(a.candidate),
++    });
++    setTimeout(() => {
++      tryConsume({ text: '9999', botUsername: 'b', platformId: 'tg:1', isGroup: false });
++    }, 60);
++    await expect(waiter).rejects.toThrow(/invalidated by wrong code \(9999\)/);
++    expect(attempts).toEqual(['9999']);
++    expect(getStatus(r.code)).toBe('invalidated');
++  });
++
++  it('a correct code consumes without firing onAttempt', async () => {
++    const r = await createPairing('main');
++    const attempts: string[] = [];
++    const waiter = waitForPairing(r.code, {
++      pollMs: 30,
++      onAttempt: (a) => attempts.push(a.candidate),
++    });
++    setTimeout(() => {
++      tryConsume({ text: r.code, botUsername: 'b', platformId: 'tg:1', isGroup: false });
++    }, 60);
++    const consumed = await waiter;
++    expect(consumed.status).toBe('consumed');
++    expect(attempts).toEqual([]);
++  });
++
++  it('ignores non-code messages and keeps the pairing pending', async () => {
++    const r = await createPairing('main');
++    await tryConsume({ text: 'hello there', botUsername: 'b', platformId: 'p', isGroup: false });
++    const after = getPairing(r.code);
++    expect(after?.status).toBe('pending');
++    expect(after?.attempts ?? []).toHaveLength(0);
++  });
++
++  it('a second code attempt after invalidation does not match', async () => {
++    const r = await createPairing('main');
++    await tryConsume({ text: '9999', botUsername: 'b', platformId: 'p', isGroup: false });
++    const retry = await tryConsume({ text: r.code, botUsername: 'b', platformId: 'p', isGroup: false });
++    expect(retry).toBeNull();
++  });
++});
++
++describe('intent passthrough', () => {
++  it('preserves wire-to and new-agent intents', async () => {
++    const a = await createPairing({ kind: 'wire-to', folder: 'work' });
++    const b = await createPairing({ kind: 'new-agent', folder: 'side' });
++    const ca = await tryConsume({ text: `@b ${a.code}`, botUsername: 'b', platformId: 'p1', isGroup: true });
++    const cb = await tryConsume({ text: `@b ${b.code}`, botUsername: 'b', platformId: 'p2', isGroup: true });
++    expect(ca!.intent).toEqual({ kind: 'wire-to', folder: 'work' });
++    expect(cb!.intent).toEqual({ kind: 'new-agent', folder: 'side' });
++  });
++});
+diff --git a/src/channels/telegram-pairing.ts b/src/channels/telegram-pairing.ts
+new file mode 100644
+index 0000000..4fd05a0
+--- /dev/null
++++ b/src/channels/telegram-pairing.ts
+@@ -0,0 +1,339 @@
++/**
++ * Telegram pairing — proves the operator owns the chat they're registering.
++ *
++ * BotFather hands out tokens with no user binding, so anyone who guesses the
++ * bot's username can DM it. Pairing closes that gap: setup creates a one-time
++ * 4-digit code and the operator echoes it back from the chat they want to
++ * register. The message must be exactly the 4 digits (optionally prefixed by
++ * `@botname ` for groups with privacy ON) — arbitrary messages that happen to
++ * contain a 4-digit number do NOT match. The inbound interceptor in
++ * telegram.ts matches the code, records the chat, upserts the paired user,
++ * and (if no owner exists yet) promotes them to owner — all before the
++ * message ever reaches the router.
++ *
++ * Storage is a JSON file at data/telegram-pairings.json — single-process,
++ * read-modify-write under an in-process mutex.
++ */
++import fs from 'fs';
++import path from 'path';
++
++import { DATA_DIR } from '../config.js';
++import { log } from '../log.js';
++
++export type PairingIntent = 'main' | { kind: 'wire-to'; folder: string } | { kind: 'new-agent'; folder: string };
++export type PairingStatus = 'pending' | 'consumed' | 'invalidated' | 'unknown';
++
++export interface ConsumedDetails {
++  platformId: string;
++  isGroup: boolean;
++  name: string | null;
++  adminUserId: string | null;
++  consumedAt: string;
++}
++
++export interface PairingAttempt {
++  candidate: string;
++  platformId: string;
++  at: string;
++  matched: boolean;
++}
++
++export interface PairingRecord {
++  code: string;
++  intent: PairingIntent;
++  createdAt: string;
++  status: Exclude<PairingStatus, 'unknown'>;
++  consumed?: ConsumedDetails;
++  /** Recent pairing attempts observed while this record was pending. Capped. */
++  attempts?: PairingAttempt[];
++}
++
++const MAX_ATTEMPTS_PER_RECORD = 10;
++
++function intentEquals(a: PairingIntent, b: PairingIntent): boolean {
++  if (a === 'main' || b === 'main') return a === b;
++  return a.kind === b.kind && a.folder === b.folder;
++}
++
++interface Store {
++  pairings: PairingRecord[];
++}
++
++/** Pairing codes do not expire — they are consumed on match or invalidated by wrong guesses. */
++const FILE_NAME = 'telegram-pairings.json';
++
++let storePathOverride: string | null = null;
++export function _setStorePathForTest(p: string | null): void {
++  storePathOverride = p;
++}
++
++function storePath(): string {
++  return storePathOverride ?? path.join(DATA_DIR, FILE_NAME);
++}
++
++let mutex: Promise<unknown> = Promise.resolve();
++function withLock<T>(fn: () => Promise<T> | T): Promise<T> {
++  const next = mutex.then(() => fn());
++  mutex = next.catch(() => {});
++  return next;
++}
++
++function readStore(): Store {
++  try {
++    const raw = fs.readFileSync(storePath(), 'utf8');
++    const parsed = JSON.parse(raw) as Store;
++    if (!Array.isArray(parsed.pairings)) return { pairings: [] };
++    return parsed;
++  } catch {
++    return { pairings: [] };
++  }
++}
++
++function writeStore(store: Store): void {
++  const p = storePath();
++  fs.mkdirSync(path.dirname(p), { recursive: true });
++  const tmp = `${p}.tmp`;
++  fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
++  fs.renameSync(tmp, p);
++}
++
++/** Clean up old consumed/invalidated records (keep last 50). */
++function sweep(store: Store): boolean {
++  if (store.pairings.length <= 50) return false;
++  store.pairings = store.pairings.slice(-50);
++  return true;
++}
++
++function generateCode(active: Set<string>): string {
++  // 4-digit numeric, zero-padded. 10k space, fine for one-at-a-time intents.
++  for (let i = 0; i < 50; i++) {
++    const code = Math.floor(Math.random() * 10000)
++      .toString()
++      .padStart(4, '0');
++    if (!active.has(code)) return code;
++  }
++  throw new Error('Could not allocate a free pairing code (too many active).');
++}
++
++export async function createPairing(intent: PairingIntent): Promise<PairingRecord> {
++  return withLock(() => {
++    const store = readStore();
++    sweep(store);
++    // Replace-by-default: a new pairing for an intent supersedes any existing
++    // pending pairing for the same intent. Old waitForPairing calls observe
++    // `invalidated` and exit on their own.
++    for (const r of store.pairings) {
++      if (r.status === 'pending' && intentEquals(r.intent, intent)) {
++        r.status = 'invalidated';
++        log.info('Pairing superseded by new request', { code: r.code, intent });
++      }
++    }
++    const active = new Set(store.pairings.filter((r) => r.status === 'pending').map((r) => r.code));
++    const record: PairingRecord = {
++      code: generateCode(active),
++      intent,
++      createdAt: new Date().toISOString(),
++      status: 'pending',
++    };
++    store.pairings.push(record);
++    writeStore(store);
++    log.info('Pairing created', { code: record.code, intent });
++    return record;
++  });
++}
++
++export interface ConsumeInput {
++  text: string;
++  botUsername: string;
++  platformId: string;
++  isGroup: boolean;
++  name?: string | null;
++  adminUserId?: string | null;
++}
++
++/** Strip leading @botname and return the trimmed remainder, or null if not addressed. */
++export function extractAddressedText(text: string, botUsername: string): string | null {
++  const trimmed = text.trim();
++  const re = new RegExp(`^@${botUsername.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}\\b`, 'i');
++  const m = trimmed.match(re);
++  if (!m) return null;
++  return trimmed.slice(m[0].length).trim();
++}
++
++/**
++ * Extract a pairing code from an inbound message. The message must be exactly
++ * 4 digits (optionally prefixed by `@botname `) — loose matches like
++ * "my pin is 1234" are rejected to avoid false positives from chatter.
++ */
++export function extractCode(text: string, botUsername: string): string | null {
++  const addressed = extractAddressedText(text, botUsername);
++  const candidate = (addressed !== null ? addressed : text).trim();
++  const m = candidate.match(/^(\d{4})$/);
++  return m ? m[1] : null;
++}
++
++/**
++ * Try to match an inbound message against a pending pairing. On match,
++ * marks the pairing consumed atomically and returns the record. Returns
++ * null on no match or expiry (silent drop).
++ */
++export async function tryConsume(input: ConsumeInput): Promise<PairingRecord | null> {
++  const code = extractCode(input.text, input.botUsername);
++  if (!code) return null;
++  return withLock(() => {
++    const store = readStore();
++    const now = Date.now();
++    sweep(store);
++    const record = store.pairings.find((r) => r.code === code && r.status === 'pending');
++    if (!record) {
++      // Miss: record the attempt on every currently-pending record so each
++      // waitForPairing caller can surface it as user feedback.
++      const attempt: PairingAttempt = {
++        candidate: code,
++        platformId: input.platformId,
++        at: new Date(now).toISOString(),
++        matched: false,
++      };
++      let recorded = false;
++      for (const r of store.pairings) {
++        if (r.status !== 'pending') continue;
++        r.attempts = [...(r.attempts ?? []), attempt].slice(-MAX_ATTEMPTS_PER_RECORD);
++        // One attempt per code. A wrong guess invalidates the pairing
++        // immediately — pair-telegram observes the `invalidated` signal and
++        // auto-issues a fresh code (up to a retry cap).
++        r.status = 'invalidated';
++        recorded = true;
++      }
++      writeStore(store);
++      if (recorded) {
++        log.info('Pairing invalidated by wrong attempt', { candidate: code, platformId: input.platformId });
++      }
++      return null;
++    }
++    record.status = 'consumed';
++    record.consumed = {
++      platformId: input.platformId,
++      isGroup: input.isGroup,
++      name: input.name ?? null,
++      adminUserId: input.adminUserId ?? null,
++      consumedAt: new Date(now).toISOString(),
++    };
++    record.attempts = [
++      ...(record.attempts ?? []),
++      { candidate: code, platformId: input.platformId, at: new Date(now).toISOString(), matched: true },
++    ].slice(-MAX_ATTEMPTS_PER_RECORD);
++    writeStore(store);
++    log.info('Pairing consumed', { code, platformId: input.platformId, intent: record.intent });
++    return record;
++  });
++}
++
++export function getStatus(code: string): PairingStatus {
++  const store = readStore();
++  sweep(store);
++  const r = store.pairings.find((p) => p.code === code);
++  if (!r) return 'unknown';
++  return r.status;
++}
++
++export function getPairing(code: string): PairingRecord | null {
++  const store = readStore();
++  sweep(store);
++  return store.pairings.find((p) => p.code === code) ?? null;
++}
++
++export interface WaitForPairingOptions {
++  /** Polling interval as a fallback when fs.watch misses an event. */
++  pollMs?: number;
++  /** Fires once per new attempt recorded against this pairing (misses only). */
++  onAttempt?: (attempt: PairingAttempt) => void;
++}
++
++/**
++ * Resolve when the pairing is consumed; reject when it is invalidated
++ * (wrong code guess). Waits indefinitely — codes do not expire.
++ * Uses fs.watch as the primary signal with a slow poll fallback.
++ */
++export async function waitForPairing(code: string, opts: WaitForPairingOptions = {}): Promise<PairingRecord> {
++  const pollMs = opts.pollMs ?? 1000;
++  const initial = getPairing(code);
++  if (!initial) throw new Error(`Unknown pairing code: ${code}`);
++
++  return new Promise<PairingRecord>((resolve, reject) => {
++    let watcher: fs.FSWatcher | null = null;
++    let interval: NodeJS.Timeout | null = null;
++    let settled = false;
++
++    const cleanup = () => {
++      settled = true;
++      if (watcher)
++        try {
++          watcher.close();
++        } catch {
++          /* ignore */
++        }
++      if (interval) clearInterval(interval);
++    };
++
++    let seenAttempts = 0;
++    const check = () => {
++      if (settled) return;
++      const r = getPairing(code);
++      if (!r) {
++        cleanup();
++        reject(new Error(`Pairing ${code} disappeared`));
++        return;
++      }
++      // Surface any new miss attempts since the last tick. Only fire for
++      // misses — matches are signaled by `status === 'consumed'` below.
++      if (opts.onAttempt && r.attempts) {
++        for (let i = seenAttempts; i < r.attempts.length; i++) {
++          const a = r.attempts[i];
++          if (!a.matched) {
++            try {
++              opts.onAttempt(a);
++            } catch {
++              /* ignore */
++            }
++          }
++        }
++        seenAttempts = r.attempts.length;
++      }
++      if (r.status === 'consumed') {
++        cleanup();
++        resolve(r);
++        return;
++      }
++      if (r.status === 'invalidated') {
++        cleanup();
++        const lastMiss = r.attempts
++          ?.slice()
++          .reverse()
++          .find((a) => !a.matched);
++        reject(new Error(`Pairing ${code} invalidated by wrong code${lastMiss ? ` (${lastMiss.candidate})` : ''}`));
++        return;
++      }
++    };
++
++    try {
++      const dir = path.dirname(storePath());
++      fs.mkdirSync(dir, { recursive: true });
++      watcher = fs.watch(dir, (_event, fname) => {
++        if (!fname || fname.toString().startsWith(path.basename(storePath()))) check();
++      });
++    } catch {
++      // fs.watch unsupported — poll-only is fine
++    }
++    interval = setInterval(check, pollMs);
++    check();
++  });
++}
++
++/** Test helper — wipe the store. */
++export function _resetForTest(): void {
++  try {
++    fs.unlinkSync(storePath());
++  } catch {
++    // ignore
++  }
++}
+diff --git a/src/channels/telegram.ts b/src/channels/telegram.ts
+new file mode 100644
+index 0000000..35be4b9
+--- /dev/null
++++ b/src/channels/telegram.ts
+@@ -0,0 +1,274 @@
++/**
++ * Telegram channel adapter (v2) — uses Chat SDK bridge, with a pairing
++ * interceptor wrapped around onInbound to verify chat ownership before
++ * registration. See telegram-pairing.ts for the why.
++ */
++import { createTelegramAdapter } from '@chat-adapter/telegram';
++
++import { readEnvFile } from '../env.js';
++import { log } from '../log.js';
++import { createMessagingGroup, getMessagingGroupByPlatform, updateMessagingGroup } from '../db/messaging-groups.js';
++import { grantRole, hasAnyOwner } from '../modules/permissions/db/user-roles.js';
++import { upsertUser } from '../modules/permissions/db/users.js';
++import { createChatSdkBridge, type ReplyContext } from './chat-sdk-bridge.js';
++import { sanitizeTelegramLegacyMarkdown } from './telegram-markdown-sanitize.js';
++import { registerChannelAdapter } from './channel-registry.js';
++import type { ChannelAdapter, ChannelSetup, InboundMessage } from './adapter.js';
++import { tryConsume } from './telegram-pairing.js';
++
++/**
++ * Retry a one-shot operation that can fail on transient network errors at
++ * cold-start (DNS hiccups, brief upstream outages). Exponential backoff capped
++ * at 5 attempts — if the network is truly down we surface it instead of
++ * hanging the service indefinitely.
++ */
++async function withRetry<T>(fn: () => Promise<T>, label: string, maxAttempts = 5): Promise<T> {
++  let lastErr: unknown;
++  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
++    try {
++      return await fn();
++    } catch (err) {
++      lastErr = err;
++      if (attempt === maxAttempts) break;
++      const delay = Math.min(16000, 1000 * 2 ** (attempt - 1));
++      log.warn('Telegram setup failed, retrying', { label, attempt, delayMs: delay, err });
++      await new Promise((r) => setTimeout(r, delay));
++    }
++  }
++  throw lastErr;
++}
++
++// eslint-disable-next-line @typescript-eslint/no-explicit-any
++function extractReplyContext(raw: Record<string, any>): ReplyContext | null {
++  if (!raw.reply_to_message) return null;
++  const reply = raw.reply_to_message;
++  return {
++    text: reply.text || reply.caption || '',
++    sender: reply.from?.first_name || reply.from?.username || 'Unknown',
++  };
++}
++
++/** Look up the bot username via Telegram getMe. Cached after first call. */
++async function fetchBotUsername(token: string): Promise<string | null> {
++  try {
++    const res = await fetch(`https://api.telegram.org/bot${token}/getMe`);
++    const json = (await res.json()) as { ok: boolean; result?: { username?: string } };
++    return json.ok ? (json.result?.username ?? null) : null;
++  } catch (err) {
++    log.warn('Telegram getMe failed', { err });
++    return null;
++  }
++}
++
++function isGroupPlatformId(platformId: string): boolean {
++  // platformId is "telegram:<chatId>". Negative chat IDs are groups/channels.
++  const id = platformId.split(':').pop() ?? '';
++  return id.startsWith('-');
++}
++
++interface InboundFields {
++  text: string;
++  authorUserId: string | null;
++}
++
++function readInboundFields(message: InboundMessage): InboundFields {
++  if (message.kind !== 'chat-sdk' || !message.content || typeof message.content !== 'object') {
++    return { text: '', authorUserId: null };
++  }
++  const c = message.content as { text?: string; author?: { userId?: string } };
++  return { text: c.text ?? '', authorUserId: c.author?.userId ?? null };
++}
++
++/**
++ * Build an onInbound interceptor that consumes pairing codes before they
++ * reach the router. On match: records the chat + its paired user, promotes
++ * the user to owner if the instance has no owner yet, and short-circuits.
++ * On miss: forwards to the host.
++ */
++/**
++ * Send a one-shot confirmation back to the paired chat. Best-effort — failures
++ * are logged but never propagated, so a Telegram outage can't undo a successful
++ * pairing or trigger the interceptor's fail-open path.
++ */
++async function sendPairingConfirmation(token: string, platformId: string): Promise<void> {
++  const chatId = platformId.split(':').slice(1).join(':');
++  if (!chatId) return;
++  try {
++    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify({
++        chat_id: chatId,
++        text: 'Pairing success! Head back to the NanoClaw installer to finish setup.',
++      }),
++    });
++    if (!res.ok) {
++      log.warn('Telegram pairing confirmation non-OK', { status: res.status });
++    }
++  } catch (err) {
++    log.warn('Telegram pairing confirmation failed', { err });
++  }
++}
++
++function createPairingInterceptor(
++  botUsernamePromise: Promise<string | null>,
++  hostOnInbound: ChannelSetup['onInbound'],
++  token: string,
++  channelType: string,
++): ChannelSetup['onInbound'] {
++  return async (platformId, threadId, message) => {
++    try {
++      const botUsername = await botUsernamePromise;
++      if (!botUsername) {
++        hostOnInbound(platformId, threadId, message);
++        return;
++      }
++      const { text, authorUserId } = readInboundFields(message);
++      if (!text) {
++        hostOnInbound(platformId, threadId, message);
++        return;
++      }
++      const consumed = await tryConsume({
++        text,
++        botUsername,
++        platformId,
++        isGroup: isGroupPlatformId(platformId),
++        adminUserId: authorUserId,
++      });
++      if (!consumed) {
++        hostOnInbound(platformId, threadId, message);
++        return;
++      }
++      // Pairing matched — record the chat and short-circuit so the
++      // code-bearing message never reaches an agent. Privilege is now a
++      // property of the paired user, not the chat: upsert the user, and if
++      // this instance has no owner yet, promote them to owner.
++      const existing = getMessagingGroupByPlatform(channelType, platformId);
++      if (existing) {
++        updateMessagingGroup(existing.id, {
++          is_group: consumed.consumed!.isGroup ? 1 : 0,
++        });
++      } else {
++        createMessagingGroup({
++          id: `mg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
++          channel_type: channelType,
++          platform_id: platformId,
++          name: consumed.consumed!.name,
++          is_group: consumed.consumed!.isGroup ? 1 : 0,
++          unknown_sender_policy: 'strict',
++          created_at: new Date().toISOString(),
++        });
++      }
++
++      const pairedUserId = `${channelType}:${consumed.consumed!.adminUserId}`;
++      upsertUser({
++        id: pairedUserId,
++        kind: channelType,
++        display_name: null,
++        created_at: new Date().toISOString(),
++      });
++
++      let promotedToOwner = false;
++      if (!hasAnyOwner()) {
++        grantRole({
++          user_id: pairedUserId,
++          role: 'owner',
++          agent_group_id: null,
++          granted_by: null,
++          granted_at: new Date().toISOString(),
++        });
++        promotedToOwner = true;
++      }
++
++      log.info('Telegram pairing accepted — chat registered', {
++        platformId,
++        pairedUser: pairedUserId,
++        promotedToOwner,
++        intent: consumed.intent,
++      });
++
++      await sendPairingConfirmation(token, platformId);
++    } catch (err) {
++      log.error('Telegram pairing interceptor error', { err });
++      // Fail open: pass through so a pairing bug doesn't break normal traffic.
++      hostOnInbound(platformId, threadId, message);
++    }
++  };
++}
++
++/**
++ * One registered Telegram bot.
++ *
++ * `channelType` is the key the whole host uses to tell bots apart: the
++ * registry stores live adapters under it, `messaging_groups.channel_type`
++ * records it, and the router derives user ids from it. Telegram hands every
++ * bot the SAME numeric chat id for a given private chat, so without a
++ * distinct channelType a second bot's DMs would collide with the first's.
++ *
++ * The first entry is the original single-bot behaviour, unchanged.
++ */
++interface TelegramBot {
++  channelType: string;
++  tokenEnv: string;
++}
++
++const TELEGRAM_BOTS: TelegramBot[] = [
++  { channelType: 'telegram', tokenEnv: 'TELEGRAM_BOT_TOKEN' },
++  { channelType: 'telegram-cook', tokenEnv: 'TELEGRAM_COOK_BOT_TOKEN' },
++];
++
++function createTelegramChannel(bot: TelegramBot): ChannelAdapter | null {
++  const env = readEnvFile([bot.tokenEnv]);
++  const token = env[bot.tokenEnv];
++  if (!token) return null;
++  const telegramAdapter = createTelegramAdapter({
++    botToken: token,
++    mode: 'polling',
++  });
++  const bridge = createChatSdkBridge({
++    adapter: telegramAdapter,
++    concurrency: 'concurrent',
++    extractReplyContext,
++    supportsThreads: false,
++    transformOutboundText: sanitizeTelegramLegacyMarkdown,
++    maxTextLength: 4000,
++  });
++
++  const botUsernamePromise = fetchBotUsername(token);
++
++  const wrapped: ChannelAdapter = {
++    ...bridge,
++    // Override the bridge's identity (it takes both from the Chat SDK
++    // adapter, which is always literally "telegram") so each bot occupies
++    // its own slot in the channel registry.
++    name: bot.channelType,
++    channelType: bot.channelType,
++    resolveChannelName: async (platformId: string) => {
++      const chatId = platformId.split(':').slice(1).join(':');
++      if (!chatId) return null;
++      try {
++        const res = await fetch(`https://api.telegram.org/bot${token}/getChat`, {
++          method: 'POST',
++          headers: { 'content-type': 'application/json' },
++          body: JSON.stringify({ chat_id: chatId }),
++        });
++        const data = (await res.json()) as { ok?: boolean; result?: { title?: string } };
++        return data.ok ? (data.result?.title ?? null) : null;
++      } catch {
++        return null;
++      }
++    },
++    async setup(hostConfig: ChannelSetup) {
++      const intercepted: ChannelSetup = {
++        ...hostConfig,
++        onInbound: createPairingInterceptor(botUsernamePromise, hostConfig.onInbound, token, bot.channelType),
++      };
++      return withRetry(() => bridge.setup(intercepted), 'bridge.setup');
++    },
++  };
++  return wrapped;
++}
++
++for (const bot of TELEGRAM_BOTS) {
++  registerChannelAdapter(bot.channelType, { factory: () => createTelegramChannel(bot) });
++}
+diff --git a/src/providers/index.ts b/src/providers/index.ts
+index 3ec9512..f5c22c4 100644
+--- a/src/providers/index.ts
++++ b/src/providers/index.ts
+@@ -4,3 +4,5 @@
+ // needs (claude, mock) don't appear here.
+ //
+ // Skills add a new provider by appending one import line below.
++
++import './opencode.js';
+diff --git a/src/providers/opencode.ts b/src/providers/opencode.ts
+new file mode 100644
+index 0000000..444cc00
+--- /dev/null
++++ b/src/providers/opencode.ts
+@@ -0,0 +1,51 @@
++/**
++ * Host-side container config for the `opencode` provider.
++ *
++ * OpenCode's `opencode serve` process stores state under XDG_DATA_HOME, which
++ * we pin to a per-session host directory mounted at /opencode-xdg. The
++ * OPENCODE_* env vars tell the CLI which provider/model to use at runtime
++ * (read on the host, injected into the container). NO_PROXY / no_proxy are
++ * merged with host values so the in-container OpenCode client can talk to
++ * 127.0.0.1 even when HTTPS_PROXY is set by OneCLI.
++ */
++import fs from 'fs';
++import path from 'path';
++
++import { readEnvFile } from '../env.js';
++import { registerProviderContainerConfig } from './provider-container-registry.js';
++
++function mergeNoProxy(current: string | undefined, additions: string): string {
++  if (!current?.trim()) return additions;
++  const parts = new Set(
++    current
++      .split(/[\s,]+/)
++      .map((s) => s.trim())
++      .filter(Boolean),
++  );
++  for (const addition of additions.split(',')) {
++    const trimmed = addition.trim();
++    if (trimmed) parts.add(trimmed);
++  }
++  return [...parts].join(',');
++}
++
++registerProviderContainerConfig('opencode', (ctx) => {
++  const opencodeDir = path.join(ctx.sessionDir, 'opencode-xdg');
++  fs.mkdirSync(opencodeDir, { recursive: true });
++
++  const env: Record<string, string> = {
++    XDG_DATA_HOME: '/opencode-xdg',
++    NO_PROXY: mergeNoProxy(ctx.hostEnv.NO_PROXY, '127.0.0.1,localhost'),
++    no_proxy: mergeNoProxy(ctx.hostEnv.no_proxy, '127.0.0.1,localhost'),
++  };
++  const providerEnv = readEnvFile(['OPENCODE_BASE_URL', 'OPENCODE_PROVIDER', 'OPENCODE_MODEL', 'OPENCODE_SMALL_MODEL']);
++  for (const key of ['OPENCODE_BASE_URL', 'OPENCODE_PROVIDER', 'OPENCODE_MODEL', 'OPENCODE_SMALL_MODEL'] as const) {
++    const value = ctx.hostEnv[key] || providerEnv[key];
++    if (value) env[key] = value;
++  }
++
++  return {
++    mounts: [{ hostPath: opencodeDir, containerPath: '/opencode-xdg', readonly: false }],
++    env,
++  };
++});

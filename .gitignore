@@ -1,0 +1,5 @@
+/.nanoclaw-runtime/
+/.nanoclaw-install.*/
+/.agent.env
+/.env*
+.DS_Store
