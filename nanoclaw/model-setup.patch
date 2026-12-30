@@ -1,0 +1,135 @@
+--- a/setup/auto.ts
++++ b/setup/auto.ts
+@@ -57,6 +57,7 @@
+ import { emit as phEmit } from './lib/diagnostics.js';
+ import { accentGreen, brandBody, brandBold, brandChip, dimWrap, fitToWidth, fmtDuration, note, wrapForGutter } from './lib/theme.js';
+ import { isValidTimezone } from '../src/timezone.js';
++import { readEnvFile } from '../src/env.js';
+ 
+ const CLI_AGENT_NAME = 'Terminal Agent';
+ const RUN_START = Date.now();
+@@ -278,7 +279,21 @@
+   }
+ 
+   if (!skip.has('auth')) {
+-    await runAuthStep();
++    const current = readEnvFile(['DIARIO_PROVIDER']).DIARIO_PROVIDER;
++    const provider = ensureAnswer(await brightSelect<'claude' | 'openrouter'>({
++      message: 'Which model provider do you want to use?',
++      options: [
++        { value: 'claude', label: 'Anthropic', hint: 'Claude API key or subscription' },
++        { value: 'openrouter', label: 'OpenRouter', hint: 'choose a tool-calling model' },
++      ],
++      initialValue: current === 'opencode' ? 'openrouter' : 'claude',
++    }));
++    if (provider === 'openrouter') {
++      await runOpenRouterAuth();
++    } else {
++      await runAuthStep();
++    }
++    writeEnvLine('DIARIO_PROVIDER', provider === 'openrouter' ? 'opencode' : 'claude');
+   }
+ 
+   if (!skip.has('mounts')) {
+@@ -704,6 +719,57 @@
+ 
+ // ─── auth step (select → branch) ────────────────────────────────────────
+ 
++async function runOpenRouterAuth(): Promise<void> {
++  const configured = readEnvFile(['OPENCODE_MODEL']).OPENCODE_MODEL;
++  const defaultModel = configured?.startsWith('openrouter/')
++    ? configured.slice('openrouter/'.length) : 'qwen/qwen3.8-flash';
++  const model = ensureAnswer(await p.text({
++    message: 'OpenRouter model ID',
++    defaultValue: defaultModel,
++    placeholder: defaultModel,
++    validate: (value) => {
++      if (value?.trim() && !/^[\w.-]+\/[\w.:-]+$/.test(value.trim())) {
++        return 'Enter the model ID from OpenRouter, for example qwen/qwen3.8-flash.';
++      }
++    },
++  })).trim() || defaultModel;
++
++  const secrets = spawnSync('onecli', ['secrets', 'list'], {
++    encoding: 'utf-8',
++    stdio: ['ignore', 'pipe', 'ignore'],
++  });
++  if (secrets.status !== 0) {
++    await fail('auth', "Couldn't read the OneCLI vault.", 'Check that OneCLI is running and retry setup.');
++    return;
++  }
++  const entries: { data?: Array<{ name?: string; hostPattern?: string; type?: string }> } =
++    JSON.parse(secrets.stdout);
++  const connected = entries.data?.some((entry) =>
++    entry.name === 'OpenRouter' && entry.hostPattern === 'openrouter.ai' && entry.type === 'generic',
++  );
++  if (!connected) {
++    const key = ensureAnswer(await p.password({
++      message: 'Paste your OpenRouter API key',
++      clearOnError: true,
++      validate: (value) => value?.trim() ? undefined : 'An API key is required.',
++    })).trim();
++    const result = spawnSync('onecli', [
++      'secrets', 'create', '--name', 'OpenRouter', '--type', 'generic',
++      '--value', key, '--host-pattern', 'openrouter.ai',
++      '--header-name', 'Authorization', '--value-format', 'Bearer {value}',
++    ], { stdio: 'ignore' });
++    if (result.status !== 0) {
++      await fail('auth', "Couldn't save the OpenRouter key.", 'Check the OneCLI vault and retry setup.');
++      return;
++    }
++  }
++
++  writeEnvLine('OPENCODE_PROVIDER', 'openrouter');
++  writeEnvLine('OPENCODE_MODEL', `openrouter/${model}`);
++  writeEnvLine('OPENCODE_BASE_URL', 'https://openrouter.ai/api/v1');
++  p.log.success(brandBody('OpenRouter settings saved.'));
++}
++
+ async function runAuthStep(): Promise<void> {
+   if (anthropicSecretExists()) {
+     p.log.success(brandBody('Your Claude account is already connected.'));
+--- a/src/container-config.ts
++++ b/src/container-config.ts
+@@ -13,6 +13,7 @@
+ import path from 'path';
+ 
+ import { GROUPS_DIR } from './config.js';
++import { readEnvFile } from './env.js';
+ 
+ export interface McpServerConfig {
+   command: string;
+@@ -125,6 +126,7 @@
+ export function initContainerConfig(folder: string): boolean {
+   const p = configPath(folder);
+   if (fs.existsSync(p)) return false;
+-  writeContainerConfig(folder, emptyConfig());
++  const provider = readEnvFile(['DIARIO_PROVIDER']).DIARIO_PROVIDER;
++  writeContainerConfig(folder, { ...emptyConfig(), provider });
+   return true;
+ }
+--- a/scripts/init-first-agent.ts
++++ b/scripts/init-first-agent.ts
+@@ -48,6 +48,8 @@
+ import { getUserRoles, grantRole } from '../src/modules/permissions/db/user-roles.js';
+ import { upsertUser } from '../src/modules/permissions/db/users.js';
+ import { initGroupFilesystem } from '../src/group-init.js';
++import { updateContainerConfig } from '../src/container-config.js';
++import { readEnvFile } from '../src/env.js';
+ import { namespacedPlatformId } from '../src/platform-id.js';
+ import type { AgentGroup, MessagingGroup } from '../src/types.js';
+ 
+@@ -209,6 +211,13 @@
+       `You are ${args.agentName}, a personal NanoClaw agent for ${args.displayName}. ` +
+       'When the user first reaches out (or you receive a system welcome prompt), introduce yourself briefly and invite them to chat. Keep replies concise.',
+   });
++
++  const provider = readEnvFile(['DIARIO_PROVIDER']).DIARIO_PROVIDER;
++  if (provider) {
++    updateContainerConfig(folder, (config) => {
++      config.provider = provider;
++    });
++  }
+ 
+   // 2b. Assign the user a role for this agent group. The caller picks via
+   // --role; the channel drivers default to 'owner' for the self-host case.

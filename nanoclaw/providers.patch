@@ -1,0 +1,178 @@
+--- a/setup/auto.ts
++++ b/setup/auto.ts
+@@ -62,6 +62,15 @@
+ const CLI_AGENT_NAME = 'Terminal Agent';
+ const RUN_START = Date.now();
+ 
++const modelProviders = {
++  openrouter: { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'qwen/qwen3.8-flash' },
++  openai: { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1' },
++  gemini: { label: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
++  custom: { label: 'Other OpenAI-compatible provider' },
++} as const;
++
++type ModelProvider = keyof typeof modelProviders;
++
+ type ChannelChoice = 'telegram' | 'discord' | 'whatsapp' | 'signal' | 'teams' | 'slack' | 'imessage' | 'other' | 'skip';
+ 
+ async function main(): Promise<void> {
+@@ -279,21 +288,23 @@
+   }
+ 
+   if (!skip.has('auth')) {
+-    const current = readEnvFile(['DIARIO_PROVIDER']).DIARIO_PROVIDER;
+-    const provider = ensureAnswer(await brightSelect<'claude' | 'openrouter'>({
++    const current = readEnvFile(['DIARIO_PROVIDER', 'OPENCODE_PROVIDER']);
++    const providerIds = Object.keys(modelProviders) as ModelProvider[];
++    const saved = providerIds.find((id) => openCodeProviderId(id) === current.OPENCODE_PROVIDER);
++    const provider = ensureAnswer(await brightSelect<'claude' | ModelProvider>({
+       message: 'Which model provider do you want to use?',
+       options: [
+         { value: 'claude', label: 'Anthropic', hint: 'Claude API key or subscription' },
+-        { value: 'openrouter', label: 'OpenRouter', hint: 'choose a tool-calling model' },
++        ...providerIds.map((id) => ({ value: id, label: modelProviders[id].label })),
+       ],
+-      initialValue: current === 'opencode' ? 'openrouter' : 'claude',
++      initialValue: current.DIARIO_PROVIDER === 'opencode' ? saved ?? 'openrouter' : 'claude',
+     }));
+-    if (provider === 'openrouter') {
+-      await runOpenRouterAuth();
++    if (provider === 'claude') {
++      await runAuthStep();
+     } else {
+-      await runAuthStep();
++      await runModelProviderAuth(provider);
+     }
+-    writeEnvLine('DIARIO_PROVIDER', provider === 'openrouter' ? 'opencode' : 'claude');
++    writeEnvLine('DIARIO_PROVIDER', provider === 'claude' ? 'claude' : 'opencode');
+   }
+ 
+   if (!skip.has('mounts')) {
+@@ -719,55 +730,93 @@
+ 
+ // ─── auth step (select → branch) ────────────────────────────────────────
+ 
+-async function runOpenRouterAuth(): Promise<void> {
+-  const configured = readEnvFile(['OPENCODE_MODEL']).OPENCODE_MODEL;
+-  const defaultModel = configured?.startsWith('openrouter/')
+-    ? configured.slice('openrouter/'.length) : 'qwen/qwen3.8-flash';
++function openCodeProviderId(provider: ModelProvider): string {
++  return provider === 'openrouter' ? provider : `diario-${provider}`;
++}
++
++async function runModelProviderAuth(provider: ModelProvider): Promise<void> {
++  const preset = modelProviders[provider];
++  const providerId = openCodeProviderId(provider);
++  const saved = readEnvFile(['OPENCODE_PROVIDER', 'OPENCODE_MODEL', 'OPENCODE_BASE_URL', 'OPENCODE_SMALL_MODEL']);
++  const sameProvider = saved.OPENCODE_PROVIDER === providerId;
++  const savedUrl = sameProvider ? saved.OPENCODE_BASE_URL : undefined;
++  const baseUrl = 'baseUrl' in preset ? preset.baseUrl : ensureAnswer(await p.text({
++    message: 'OpenAI-compatible API base URL',
++    placeholder: 'https://api.example.com/v1',
++    defaultValue: savedUrl,
++    validate: (value) => {
++      const input = value?.trim() || savedUrl;
++      try {
++        const url = new URL(input ?? '');
++        if (
++          input?.startsWith('https://') && !/\s/.test(input) && !url.username && !url.password &&
++          !url.search && !url.hash && !url.pathname.includes('*') &&
++          !/\/chat\/completions\/?$/i.test(url.pathname)
++        ) return;
++      } catch {
++        // The prompt handles missing or invalid URLs.
++      }
++      return 'Enter the HTTPS base URL without credentials, query parameters, or /chat/completions.';
++    },
++  })).trim().replace(/\/+$/, '') || savedUrl!;
++  const endpoint = new URL(baseUrl);
++  const sameEndpoint = sameProvider && saved.OPENCODE_BASE_URL === baseUrl;
++  const prefix = `${providerId}/`;
++  const defaultModel = sameEndpoint && saved.OPENCODE_MODEL?.startsWith(prefix)
++    ? saved.OPENCODE_MODEL.slice(prefix.length)
++    : 'model' in preset ? preset.model : undefined;
+   const model = ensureAnswer(await p.text({
+-    message: 'OpenRouter model ID',
++    message: 'Tool-calling model ID',
+     defaultValue: defaultModel,
+     placeholder: defaultModel,
+-    validate: (value) => {
+-      if (value?.trim() && !/^[\w.-]+\/[\w.:-]+$/.test(value.trim())) {
+-        return 'Enter the model ID from OpenRouter, for example qwen/qwen3.8-flash.';
+-      }
+-    },
+-  })).trim() || defaultModel;
++    validate: (value) => /^[\w][\w./:-]*$/.test(value?.trim() || defaultModel || '')
++      ? undefined : 'Enter the exact model ID from your provider.',
++  })).trim() || defaultModel!;
++  const pathPattern = provider === 'openrouter' ? undefined
++    : `${endpoint.pathname.replace(/\/+$/, '')}/chat/completions`;
++  const secretName = provider === 'custom'
++    ? `LLM ${endpoint.host}${endpoint.pathname.replace(/\/+$/, '')}` : preset.label;
+ 
+   const secrets = spawnSync('onecli', ['secrets', 'list'], {
+     encoding: 'utf-8',
+     stdio: ['ignore', 'pipe', 'ignore'],
+   });
+-  if (secrets.status !== 0) {
++  let entries: Array<{ name?: string; hostPattern?: string; pathPattern?: string; type?: string }>;
++  try {
++    const { data } = JSON.parse(secrets.stdout ?? '');
++    if (secrets.status !== 0 || !Array.isArray(data)) throw new Error('OneCLI secret list unavailable');
++    entries = data;
++  } catch {
+     await fail('auth', "Couldn't read the OneCLI vault.", 'Check that OneCLI is running and retry setup.');
+     return;
+   }
+-  const entries: { data?: Array<{ name?: string; hostPattern?: string; type?: string }> } =
+-    JSON.parse(secrets.stdout);
+-  const connected = entries.data?.some((entry) =>
+-    entry.name === 'OpenRouter' && entry.hostPattern === 'openrouter.ai' && entry.type === 'generic',
++  const connected = entries.some((entry) =>
++    entry.name === secretName && entry.hostPattern === endpoint.hostname &&
++    entry.type === 'generic' && (entry.pathPattern ?? undefined) === pathPattern,
+   );
+   if (!connected) {
+     const key = ensureAnswer(await p.password({
+-      message: 'Paste your OpenRouter API key',
++      message: `Paste the API key for ${endpoint.hostname}`,
+       clearOnError: true,
+       validate: (value) => value?.trim() ? undefined : 'An API key is required.',
+     })).trim();
+     const result = spawnSync('onecli', [
+-      'secrets', 'create', '--name', 'OpenRouter', '--type', 'generic',
+-      '--value', key, '--host-pattern', 'openrouter.ai',
++      'secrets', 'create', '--name', secretName, '--type', 'generic',
++      '--value', key, '--host-pattern', endpoint.hostname,
++      ...(pathPattern ? ['--path-pattern', pathPattern] : []),
+       '--header-name', 'Authorization', '--value-format', 'Bearer {value}',
+     ], { stdio: 'ignore' });
+     if (result.status !== 0) {
+-      await fail('auth', "Couldn't save the OpenRouter key.", 'Check the OneCLI vault and retry setup.');
++      await fail('auth', "Couldn't save the model provider key.", 'Check the OneCLI vault and retry setup.');
+       return;
+     }
+   }
+ 
+-  writeEnvLine('OPENCODE_PROVIDER', 'openrouter');
+-  writeEnvLine('OPENCODE_MODEL', `openrouter/${model}`);
+-  writeEnvLine('OPENCODE_BASE_URL', 'https://openrouter.ai/api/v1');
+-  p.log.success(brandBody('OpenRouter settings saved.'));
++  writeEnvLine('OPENCODE_PROVIDER', providerId);
++  writeEnvLine('OPENCODE_MODEL', `${prefix}${model}`);
++  writeEnvLine('OPENCODE_BASE_URL', baseUrl);
++  if (!sameEndpoint && saved.OPENCODE_SMALL_MODEL) writeEnvLine('OPENCODE_SMALL_MODEL', '');
++  p.log.success(brandBody(`${preset.label} settings saved.`));
+ }
+ 
+ async function runAuthStep(): Promise<void> {
+--- a/container/agent-runner/src/providers/opencode.ts
++++ b/container/agent-runner/src/providers/opencode.ts
+@@ -100,6 +100,7 @@
+       ? {}
+       : {
+           [provider]: {
++            ...(provider.startsWith('diario-') ? { npm: '@ai-sdk/openai-compatible' } : {}),
+             options: { apiKey: 'placeholder', baseURL: proxyUrl },
+             ...(modelsToRegister.length > 0
+               ? {

@@ -1,9 +1,19 @@
+# Generated NanoClaw runtime and private installation state
 /.nanoclaw-runtime/
 /.nanoclaw-install.*/
 /.zoya-asr/
 /.zoya-asr-install.*/
 /.diario-asr/
 /.diario-asr-install.*/
-/.agent.env
-/.env*
+
+# Local credentials and journal copies
+.agent.env
+.env*
+*.pem
+*.key
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
 .DS_Store

@@ -1,0 +1,170 @@
+--- a/src/router.ts
++++ b/src/router.ts
+@@ -32,6 +32,7 @@
+ import { resolveSession, writeSessionMessage, writeOutboundDirect } from './session-manager.js';
+ import { prepareDiarioMessage } from './diario-voice.js';
+ import { wakeContainer } from './container-runner.js';
++import { deliverHostMessage } from './delivery.js';
+ import { getSession } from './db/sessions.js';
+ import type { AgentGroup, MessagingGroup, MessagingGroupAgent } from './types.js';
+ import type { InboundEvent } from './channels/adapter.js';
+@@ -285,7 +286,9 @@
+     const scopeOk = engages && (!senderScopeGate || senderScopeGate(event, userId, mg, agent).allowed);
+ 
+     if (engages && accessOk && scopeOk) {
+-      await deliverToAgent(agent, agentGroup, mg, event, userId, adapter?.supportsThreads === true, true);
++      await deliverToAgent(
++        agent, agentGroup, mg, event, userId, adapter?.supportsThreads === true, true, engagedCount === 0,
++      );
+       engagedCount++;
+ 
+       // Mention-sticky: ask the adapter to subscribe the thread so the
+@@ -403,6 +406,7 @@
+   userId: string | null,
+   adapterSupportsThreads: boolean,
+   wake: boolean,
++  acknowledge = false,
+ ): Promise<void> {
+   // Apply the adapter thread policy: threaded adapter in a group chat →
+   // per-thread session regardless of wiring. agent-shared preserved (it's
+@@ -451,16 +455,18 @@
+   let content = event.message.content;
+   if (event.channelType === 'telegram' && event.message.kind === 'chat-sdk'
+       && mg.is_group === 0 && !event.replyTo) {
+-    const note = await prepareDiarioMessage(content);
++    const messageId = messageIdForAgent(event.message.id, agent.agent_group_id);
++    let receipt: Promise<void> | undefined;
++    const note = await prepareDiarioMessage(content, acknowledge ? () => {
++      receipt = deliverHostMessage(session, `diario-received-${messageId}`, deliveryAddr, '👍');
++    } : undefined);
+     if (note.voiceFailed) {
+-      writeOutboundDirect(session.agent_group_id, session.id, {
+-        id: `voice-failed-${messageIdForAgent(event.message.id, agent.agent_group_id)}`,
+-        kind: 'chat',
+-        platformId: deliveryAddr.platformId,
+-        channelType: deliveryAddr.channelType,
+-        threadId: deliveryAddr.threadId,
+-        content: JSON.stringify({ text: 'I couldn’t transcribe that voice note. Try sending it again or typing it.' }),
+-      });
++      // Deliver the receipt before following it with a transcription error.
++      await receipt;
++      await deliverHostMessage(
++        session, `voice-failed-${messageId}`, deliveryAddr,
++        'I couldn’t transcribe that voice note. Try sending it again or typing it.',
++      );
+     }
+     if (note.content === null) return;
+     content = note.content;
+--- a/src/delivery.ts
++++ b/src/delivery.ts
+@@ -101,6 +101,44 @@
+     void Promise.resolve()
+       .then(() => cb(adapter))
+       .catch((err) => log.error('onDeliveryAdapterReady callback threw', { err }));
++  }
++}
++
++const inflightHostMessages = new Set<string>();
++
++/** Send a host-generated chat reply without writing to the container's outbound DB. */
++export async function deliverHostMessage(
++  session: Session,
++  id: string,
++  address: { channelType: string; platformId: string; threadId: string | null },
++  text: string,
++): Promise<void> {
++  const adapter = deliveryAdapter;
++  const deliveryId = `${session.id}:${id}`;
++  if (!adapter || inflightHostMessages.has(deliveryId)) return;
++  inflightHostMessages.add(deliveryId);
++  try {
++    const inbound = openInboundDb(session.agent_group_id, session.id);
++    try {
++      if (inbound.prepare('SELECT 1 FROM delivered WHERE message_out_id = ?').get(id)) return;
++    } finally {
++      inbound.close();
++    }
++
++    const platformId = await adapter.deliver(
++      address.channelType, address.platformId, address.threadId, 'chat', JSON.stringify({ text }),
++    );
++    const completed = openInboundDb(session.agent_group_id, session.id);
++    try {
++      migrateDeliveredTable(completed);
++      markDelivered(completed, id, platformId ?? null);
++    } finally {
++      completed.close();
++    }
++  } catch (err) {
++    log.warn('Could not deliver host reply', { sessionId: session.id, id, err });
++  } finally {
++    inflightHostMessages.delete(deliveryId);
+   }
+ }
+ 
+--- a/src/host-core.test.ts
++++ b/src/host-core.test.ts
+@@ -424,6 +424,63 @@
+     expect(wakeContainer).toHaveBeenCalled();
+   });
+ 
++  it('sends one receipt per Telegram text or voice message before model processing', async () => {
++    const { routeInbound } = await import('./router.js');
++    const { setDeliveryAdapter } = await import('./delivery.js');
++    const deliver = vi.fn().mockResolvedValue('telegram-reply');
++    setDeliveryAdapter({ deliver });
++    createMessagingGroup({
++      id: 'mg-dm',
++      channel_type: 'telegram',
++      platform_id: 'dm-123',
++      name: 'DM',
++      is_group: 0,
++      unknown_sender_policy: 'public',
++      created_at: now(),
++    });
++    createMessagingGroupAgent({
++      id: 'mga-dm',
++      messaging_group_id: 'mg-dm',
++      agent_group_id: 'ag-1',
++      engage_mode: 'pattern',
++      engage_pattern: '.',
++      sender_scope: 'all',
++      ignored_message_policy: 'drop',
++      session_mode: 'shared',
++      priority: 0,
++      created_at: now(),
++    });
++    const text: InboundEvent = {
++      channelType: 'telegram',
++      platformId: 'dm-123',
++      threadId: null,
++      message: {
++        id: 'message-text',
++        kind: 'chat-sdk',
++        content: JSON.stringify({ text: 'I went for a walk.' }),
++        timestamp: now(),
++      },
++    };
++    const voice: InboundEvent = {
++      ...text,
++      message: {
++        ...text.message,
++        id: 'message-voice',
++        content: JSON.stringify({ attachments: [{ type: 'audio' }] }),
++      },
++    };
++
++    await routeInbound(text);
++    await routeInbound(voice);
++    await routeInbound(voice);
++
++    expect(deliver.mock.calls.map(([, , , , content]) => JSON.parse(content).text)).toEqual([
++      '👍',
++      '👍',
++      'I couldn’t transcribe that voice note. Try sending it again or typing it.',
++    ]);
++  });
++
+   it('auto-creates messaging group only when the bot is addressed (mention/DM)', async () => {
+     // The router's no-mg branch is escalation-gated: plain chatter on an
+     // unknown channel stays silent (no DB writes) so a bot that sits in
